@@ -10,10 +10,10 @@ import (
 	"github.com/invopop/gobl"
 	goblnet "github.com/invopop/gobl/net"
 
-	"github.com/invopop/gobl.lookup/internal/config"
-	"github.com/invopop/gobl.lookup/internal/domain"
-	"github.com/invopop/gobl.lookup/internal/domain/delivery"
-	"github.com/invopop/gobl.lookup/internal/domain/repos"
+	"github.com/invopop/gobl.authority/internal/config"
+	"github.com/invopop/gobl.authority/internal/domain"
+	"github.com/invopop/gobl.authority/internal/domain/delivery"
+	"github.com/invopop/gobl.authority/internal/domain/repos"
 )
 
 // buildDomain wires the domain setup from configuration: it loads the
@@ -55,12 +55,12 @@ func buildDomain(ctx context.Context, cfg config.Config) (*domain.Setup, func(),
 		Identity:      id,
 		Registrations: reg,
 		Verifiers:     verifiers,
-		// The client authenticates /who requests as the lookup itself
+		// The client authenticates /who requests as the authority itself
 		// (bearer request tokens, spec §6).
 		Client: goblnet.NewClient(goblnet.WithIdentity(id.Address(), id.PrivateKey)),
 		Sender: delivery.New(),
 		// domain.New defaults this to https://<domain> when empty.
-		PublicBaseURL: strings.TrimRight(cfg.PublicBaseURL, "/"),
+		LookupBaseURL: strings.TrimRight(cfg.LookupBaseURL, "/"),
 		Logger:        slog.Default(),
 	})
 	cleanup := func() { _ = reg.Close() }

@@ -8,7 +8,7 @@ import (
 
 	goblnet "github.com/invopop/gobl/net"
 
-	"github.com/invopop/gobl.lookup/internal/domain"
+	"github.com/invopop/gobl.authority/internal/domain"
 )
 
 // requesterKey is the context key under which requireAuth stores the

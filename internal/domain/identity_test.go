@@ -14,21 +14,21 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/invopop/gobl.lookup/internal/domain"
-	"github.com/invopop/gobl.lookup/internal/domain/repos"
+	"github.com/invopop/gobl.authority/internal/domain"
+	"github.com/invopop/gobl.authority/internal/domain/repos"
 )
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-// newIdentity scaffolds a lookup identity in a tempdir and returns the
+// newIdentity scaffolds an authority identity in a tempdir and returns the
 // wrapping domain service.
 func newTestIdentity(t *testing.T) *domain.Identity {
 	t.Helper()
 	dir := t.TempDir()
 	id, err := repos.InitIdentity(repos.ScaffoldOptions{
-		Domain:    net.Address("lookup.example"),
+		Domain:    net.Address("authority.example"),
 		ConfigDir: dir,
 	})
 	require.NoError(t, err)

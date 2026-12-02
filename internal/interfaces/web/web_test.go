@@ -23,10 +23,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/invopop/gobl.lookup/internal/domain"
-	"github.com/invopop/gobl.lookup/internal/domain/models"
-	"github.com/invopop/gobl.lookup/internal/domain/repos"
-	"github.com/invopop/gobl.lookup/internal/interfaces/web"
+	"github.com/invopop/gobl.authority/internal/domain"
+	"github.com/invopop/gobl.authority/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/repos"
+	"github.com/invopop/gobl.authority/internal/interfaces/web"
 )
 
 // mockFetcher serves a map[url]bytes, with optional per-URL errors.
@@ -83,13 +83,13 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-// fixture spins up a lookup identity in a tempdir + an in-memory
+// fixture spins up an authority identity in a tempdir + an in-memory
 // registry + a mock fetcher that serves the subject's published key
 // and its GET /who identity. Returns everything the inbox test needs
 // to POST a registration.
 type fixture struct {
 	t         *testing.T
-	lookup    *models.Identity
+	identity  *models.Identity
 	subject   *dsig.PrivateKey
 	subAddr   goblnet.Address
 	verifier  *dsig.PrivateKey
@@ -104,8 +104,8 @@ type fixture struct {
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	dir := t.TempDir()
-	lookup, err := repos.InitIdentity(repos.ScaffoldOptions{
-		Domain:    goblnet.Address("lookup.example"),
+	identity, err := repos.InitIdentity(repos.ScaffoldOptions{
+		Domain:    goblnet.Address("authority.example"),
 		ConfigDir: dir,
 	})
 	require.NoError(t, err)
@@ -124,23 +124,23 @@ func newFixture(t *testing.T) *fixture {
 		},
 		errs: map[string]error{},
 	}
-	client := goblnet.NewClient(goblnet.WithFetcher(fetcher), goblnet.WithIdentity(lookup.Address(), lookup.PrivateKey))
+	client := goblnet.NewClient(goblnet.WithFetcher(fetcher), goblnet.WithIdentity(identity.Address(), identity.PrivateKey))
 	reg := repos.NewMemoryRegistrations()
 	send := &mockSender{}
 
 	setup := domain.New(domain.Deps{
-		Identity:      lookup,
+		Identity:      identity,
 		Registrations: reg,
 		Client:        client,
 		Sender:        send,
 		Verifiers:     []goblnet.Address{verifAddr},
-		PublicBaseURL: "https://lookup.example",
+		LookupBaseURL: "https://authority.example",
 		Logger:        discardLogger(),
 	})
 	mux := web.NewMux(setup, discardLogger())
-	f := &fixture{t: t, lookup: lookup, subject: subKey, subAddr: subAddr, verifier: verifKey, verifAddr: verifAddr, fetcher: fetcher, registry: reg, sender: send, mux: mux}
+	f := &fixture{t: t, identity: identity, subject: subKey, subAddr: subAddr, verifier: verifKey, verifAddr: verifAddr, fetcher: fetcher, registry: reg, sender: send, mux: mux}
 	// The registration flow resolves the sender's own GET /who, so the
-	// fixture serves the subject's identity, signed for the lookup.
+	// fixture serves the subject's identity, signed for the authority.
 	who, _ := json.Marshal(f.request(f.party(), f.subject))
 	fetcher.data[subAddr.WhoURL()] = who
 	return f
@@ -152,7 +152,7 @@ func (f *fixture) party() *org.Party {
 }
 
 // request envelopes party as a registration request from the subject
-// to the lookup, signed with each of keys, and countersigned by the
+// to the authority, signed with each of keys, and countersigned by the
 // fixture verifier binding the first.
 func (f *fixture) request(party *org.Party, keys ...*dsig.PrivateKey) *gobl.Envelope {
 	f.t.Helper()
@@ -170,7 +170,7 @@ func (f *fixture) unverified(party *org.Party, keys ...*dsig.PrivateKey) *gobl.E
 	return env
 }
 
-// signRequest signs env from the subject to the lookup with each of
+// signRequest signs env from the subject to the authority with each of
 // keys, publishing each key at the subject's address. Two keys sign a
 // key change from the first to the second.
 func (f *fixture) signRequest(env *gobl.Envelope, keys ...*dsig.PrivateKey) {
@@ -179,22 +179,22 @@ func (f *fixture) signRequest(env *gobl.Envelope, keys ...*dsig.PrivateKey) {
 		f.publish(k)
 	}
 	if len(keys) == 2 {
-		require.NoError(f.t, goblnet.SignKeyChange(env, keys[0], keys[1], f.subAddr, f.lookup.Address()))
+		require.NoError(f.t, goblnet.SignKeyChange(env, keys[0], keys[1], f.subAddr, f.identity.Address()))
 		return
 	}
 	for _, k := range keys {
-		require.NoError(f.t, goblnet.Sign(env, k, f.subAddr, f.lookup.Address()))
+		require.NoError(f.t, goblnet.Sign(env, k, f.subAddr, f.identity.Address()))
 	}
 }
 
 // signRequestAt adds a confirming signature by key from the subject to
-// the lookup made at iat, naming successor if not nil.
+// the authority made at iat, naming successor if not nil.
 func (f *fixture) signRequestAt(env *gobl.Envelope, key *dsig.PrivateKey, iat time.Time, successor *dsig.PrivateKey) {
 	f.t.Helper()
 	f.publish(key)
 	p := &head.SigningPayload{
 		UUID: env.Head.UUID, Digest: env.Head.Digest,
-		Iss: f.subAddr.String(), Aud: f.lookup.Address().String(), IssuedAt: iat.Unix(),
+		Iss: f.subAddr.String(), Aud: f.identity.Address().String(), IssuedAt: iat.Unix(),
 	}
 	if successor != nil {
 		p.Confirmation = &head.Confirmation{JKT: successor.JKT()}
@@ -210,7 +210,7 @@ func (f *fixture) publish(key *dsig.PrivateKey) {
 	f.fetcher.data[f.subAddr.KeyURL(key.ID())] = pub
 }
 
-// register POSTs env to the lookup's inbox and returns the status.
+// register POSTs env to the authority's inbox and returns the status.
 func (f *fixture) register(env *gobl.Envelope) int {
 	f.t.Helper()
 	body, err := json.Marshal(env)
@@ -247,22 +247,22 @@ func (f *fixture) counterSignAsVerifier(env *gobl.Envelope, key *dsig.PrivateKey
 	require.NoError(f.t, env.Sign(f.verifier, opts...))
 }
 
-// authority returns the payload of the lookup's countersignature on env.
+// authority returns the payload of the authority's countersignature on env.
 func (f *fixture) authority(env *gobl.Envelope) *head.SigningPayload {
 	f.t.Helper()
 	for _, sig := range env.Signatures {
 		p, err := head.SignedPayload(sig)
 		require.NoError(f.t, err)
-		if p.Iss == f.lookup.Address().String() {
+		if p.Iss == f.identity.Address().String() {
 			return p
 		}
 	}
-	f.t.Fatal("no lookup countersignature")
+	f.t.Fatal("no authority countersignature")
 	return nil
 }
 
-// renewal returns the envelope the lookup delivered to the subject,
-// signed again as a request to the lookup with keys.
+// renewal returns the envelope the authority delivered to the subject,
+// signed again as a request to the authority with keys.
 func (f *fixture) renewal(keys ...*dsig.PrivateKey) *gobl.Envelope {
 	f.t.Helper()
 	sent := f.waitForDeliveries(f.accepted)
@@ -300,11 +300,11 @@ func (f *fixture) waitForDeliveries(n int) []sentEnvelope {
 	return f.sender.records()
 }
 
-// bearer mints a request token from the subject for the lookup, as
+// bearer mints a request token from the subject for the authority, as
 // any conforming client would attach to a who request.
 func (f *fixture) bearer() string {
 	f.t.Helper()
-	token, err := goblnet.NewToken(f.subject, f.subAddr, f.lookup.Address(), 0)
+	token, err := goblnet.NewToken(f.subject, f.subAddr, f.identity.Address(), 0)
 	require.NoError(f.t, err)
 	return "Bearer " + token
 }
@@ -347,11 +347,11 @@ func TestInboxAcceptsRegistration(t *testing.T) {
 	assert.Equal(t, f.subject.JKT(), rec.Lineage[0].JKT)
 	assert.Equal(t, f.subject.ID(), rec.Lineage[0].KID)
 
-	// The request signature is dropped; the lookup's countersignature
+	// The request signature is dropped; the authority's countersignature
 	// addresses the envelope back to the subject.
 	out := rec.CountersignedEnvelope
-	require.Len(t, out.Signatures, 2, "verifier + lookup")
-	assert.Equal(t, f.lookup.Address().URI(), out.Head.From)
+	require.Len(t, out.Signatures, 2, "verifier + authority")
+	assert.Equal(t, f.identity.Address().URI(), out.Head.From)
 	assert.Equal(t, f.subAddr.URI(), out.Head.To)
 	p := f.authority(out)
 	assert.Equal(t, f.subAddr.String(), p.Aud)
@@ -374,9 +374,9 @@ func TestInboxAcceptsRegistration(t *testing.T) {
 	assert.Equal(t, env.Head.UUID, sent[0].env.Head.UUID)
 
 	// The delivered envelope is a valid GOBL Net delivery to the
-	// subject, endorsed by the lookup for the subject's key.
-	lookupPub, _ := json.Marshal(f.lookup.PrivateKey.Public())
-	f.fetcher.data[f.lookup.Address().KeyURL(f.lookup.PrivateKey.ID())] = lookupPub
+	// subject, endorsed by the authority for the subject's key.
+	authorityPub, _ := json.Marshal(f.identity.PrivateKey.Public())
+	f.fetcher.data[f.identity.Address().KeyURL(f.identity.PrivateKey.ID())] = authorityPub
 	c := goblnet.NewClient(goblnet.WithFetcher(f.fetcher))
 	require.NoError(t, c.VerifyDelivery(context.Background(), sent[0].env, f.subAddr))
 }
@@ -395,7 +395,7 @@ func TestInboxRejectsRequests(t *testing.T) {
 	t.Run("signed by an unpublished key", func(t *testing.T) {
 		env, err := gobl.Envelop(f.party())
 		require.NoError(t, err)
-		require.NoError(t, goblnet.Sign(env, other, f.subAddr, f.lookup.Address()))
+		require.NoError(t, goblnet.Sign(env, other, f.subAddr, f.identity.Address()))
 		assert.Equal(t, http.StatusUnauthorized, f.register(env))
 	})
 
@@ -403,7 +403,7 @@ func TestInboxRejectsRequests(t *testing.T) {
 		env, err := gobl.Envelop(f.party())
 		require.NoError(t, err)
 		require.NoError(t, goblnet.Sign(env, f.subject, f.subAddr, "someone.example"))
-		env.Head.To = f.lookup.Address().URI()
+		env.Head.To = f.identity.Address().URI()
 		assert.Equal(t, http.StatusUnauthorized, f.register(env))
 	})
 
@@ -432,10 +432,10 @@ func TestInboxRejectsRequests(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	})
 
-	t.Run("forged countersignature claiming the lookup", func(t *testing.T) {
+	t.Run("forged countersignature claiming the authority", func(t *testing.T) {
 		env := f.request(f.party(), f.subject)
 		require.NoError(t, env.Sign(other,
-			head.WithIssuer(f.lookup.Address().String()),
+			head.WithIssuer(f.identity.Address().String()),
 			head.WithAudience(f.subAddr.String())))
 		assert.Equal(t, http.StatusUnauthorized, f.register(env))
 	})
@@ -594,8 +594,8 @@ func TestVerification(t *testing.T) {
 		assert.Equal(t, f.verifAddr, rec.Verifier)
 		assert.Equal(t, verifiedAt, rec.VerifiedAt, "renewal keeps the verification timestamp")
 		final := rec.CountersignedEnvelope
-		require.Len(t, final.Signatures, 2, "lookup + verifier, nothing stale")
-		assert.Equal(t, 1, sigCountBy(final, f.lookup.Address()))
+		require.Len(t, final.Signatures, 2, "authority + verifier, nothing stale")
+		assert.Equal(t, 1, sigCountBy(final, f.identity.Address()))
 		assert.Equal(t, 1, sigCountBy(final, f.verifAddr))
 	})
 
@@ -664,7 +664,7 @@ func TestInboxChecksTheSendersWho(t *testing.T) {
 }
 
 func TestInboxKeyUnavailable(t *testing.T) {
-	// The sender's key endpoint is unreachable: the lookup answers 503
+	// The sender's key endpoint is unreachable: the authority answers 503
 	// so the sender retries, not a definitive 401.
 	f := newFixture(t)
 	env := f.request(f.party(), f.subject)
@@ -754,7 +754,7 @@ func TestListing(t *testing.T) {
 
 func TestKeysEndpoint(t *testing.T) {
 	f := newFixture(t)
-	kid := f.lookup.PrivateKey.ID()
+	kid := f.identity.PrivateKey.ID()
 	resp := f.get(goblnet.KeyPath(kid))
 	defer resp.Body.Close() //nolint:errcheck
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -792,12 +792,12 @@ func TestWhoGet(t *testing.T) {
 
 	var got gobl.Envelope
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
-	assert.Equal(t, f.lookup.Address().URI(), got.Head.From)
+	assert.Equal(t, f.identity.Address().URI(), got.Head.From)
 	assert.Equal(t, f.subAddr.URI(), got.Head.To, "addressed to the requester")
 	require.Len(t, got.Signatures, 1)
 	p, err := head.SignedPayload(got.Signatures[0])
 	require.NoError(t, err)
-	assert.Equal(t, f.lookup.Address().String(), p.Iss)
+	assert.Equal(t, f.identity.Address().String(), p.Iss)
 	assert.Equal(t, f.subAddr.String(), p.Aud, "signed for the requester")
 }
 
@@ -825,7 +825,7 @@ func TestRequestAuth(t *testing.T) {
 	})
 
 	t.Run("token from an unresolvable issuer is rejected", func(t *testing.T) {
-		token, err := goblnet.NewToken(dsig.NewES256Key(), "unknown.example", f.lookup.Address(), 0)
+		token, err := goblnet.NewToken(dsig.NewES256Key(), "unknown.example", f.identity.Address(), 0)
 		require.NoError(t, err)
 		resp := f.do(http.MethodGet, goblnet.WhoPath, nil, "Bearer "+token)
 		defer resp.Body.Close() //nolint:errcheck
@@ -841,7 +841,7 @@ func TestRequestAuth(t *testing.T) {
 	})
 
 	t.Run("keys and parties stay open", func(t *testing.T) {
-		resp := f.do(http.MethodGet, goblnet.KeyPath(f.lookup.PrivateKey.ID()), nil, "")
+		resp := f.do(http.MethodGet, goblnet.KeyPath(f.identity.PrivateKey.ID()), nil, "")
 		defer resp.Body.Close() //nolint:errcheck
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 	})
@@ -854,7 +854,7 @@ func TestHealth(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 }
 
-// linkCount counts the lookup discovery links on an envelope.
+// linkCount counts the authority discovery links on an envelope.
 func linkCount(env *gobl.Envelope) int {
 	n := 0
 	for _, l := range env.Head.Links {

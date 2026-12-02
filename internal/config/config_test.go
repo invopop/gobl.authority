@@ -5,26 +5,26 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/invopop/gobl.lookup/internal/config"
+	"github.com/invopop/gobl.authority/internal/config"
 )
 
 func TestFromEnvReadsCouchParts(t *testing.T) {
-	t.Setenv("CONFIG_DIR", "/etc/lookup")
+	t.Setenv("CONFIG_DIR", "/etc/authority")
 	t.Setenv("COUCHDB_HOST", "couchdb-svc.default")
-	t.Setenv("COUCHDB_USERNAME", "lookup")
+	t.Setenv("COUCHDB_USERNAME", "authority")
 	t.Setenv("COUCHDB_PASSWORD", "s3cr3t/p@ss")
-	t.Setenv("COUCHDB_DATABASE", "gobl-lookup")
-	t.Setenv("PUBLIC_BASE_URL", "https://lookup.example")
+	t.Setenv("COUCHDB_DATABASE", "gobl-authority")
+	t.Setenv("LOOKUP_BASE_URL", "https://authority.example")
 
 	cfg := config.FromEnv()
-	assert.Equal(t, "/etc/lookup", cfg.ConfigDir)
-	assert.Equal(t, "gobl-lookup", cfg.CouchDatabase)
-	assert.Equal(t, "https://lookup.example", cfg.PublicBaseURL)
+	assert.Equal(t, "/etc/authority", cfg.ConfigDir)
+	assert.Equal(t, "gobl-authority", cfg.CouchDatabase)
+	assert.Equal(t, "https://authority.example", cfg.LookupBaseURL)
 
 	// Assembled URL uses the defaults for scheme/port and encodes the
 	// password's special characters.
 	u := cfg.CouchDBURL()
-	assert.Equal(t, "http://lookup:s3cr3t%2Fp%40ss@couchdb-svc.default:5984", u)
+	assert.Equal(t, "http://authority:s3cr3t%2Fp%40ss@couchdb-svc.default:5984", u)
 
 	// Redacted form drops the credentials — safe for logging.
 	assert.Equal(t, "http://couchdb-svc.default:5984", cfg.CouchDBRedacted())
@@ -65,20 +65,20 @@ func TestHTTPPortPrecedence(t *testing.T) {
 }
 
 func TestEnvBool(t *testing.T) {
-	assert.False(t, config.EnvBool("LOOKUP_MISSING_VAR", false))
-	assert.True(t, config.EnvBool("LOOKUP_MISSING_VAR", true))
-	t.Setenv("LOOKUP_FLAG", "true")
-	assert.True(t, config.EnvBool("LOOKUP_FLAG", false))
-	t.Setenv("LOOKUP_FLAG", "0")
-	assert.False(t, config.EnvBool("LOOKUP_FLAG", true))
-	t.Setenv("LOOKUP_FLAG", "garbage")
-	assert.True(t, config.EnvBool("LOOKUP_FLAG", true), "unparseable falls back")
+	assert.False(t, config.EnvBool("AUTHORITY_MISSING_VAR", false))
+	assert.True(t, config.EnvBool("AUTHORITY_MISSING_VAR", true))
+	t.Setenv("AUTHORITY_FLAG", "true")
+	assert.True(t, config.EnvBool("AUTHORITY_FLAG", false))
+	t.Setenv("AUTHORITY_FLAG", "0")
+	assert.False(t, config.EnvBool("AUTHORITY_FLAG", true))
+	t.Setenv("AUTHORITY_FLAG", "garbage")
+	assert.True(t, config.EnvBool("AUTHORITY_FLAG", true), "unparseable falls back")
 }
 
 func TestEnv(t *testing.T) {
-	assert.Equal(t, "fallback", config.Env("LOOKUP_MISSING_VAR", "fallback"))
-	t.Setenv("LOOKUP_SET", "value")
-	assert.Equal(t, "value", config.Env("LOOKUP_SET", "fallback"))
-	t.Setenv("LOOKUP_SET", "")
-	assert.Equal(t, "fallback", config.Env("LOOKUP_SET", "fallback"), "empty treated as unset")
+	assert.Equal(t, "fallback", config.Env("AUTHORITY_MISSING_VAR", "fallback"))
+	t.Setenv("AUTHORITY_SET", "value")
+	assert.Equal(t, "value", config.Env("AUTHORITY_SET", "fallback"))
+	t.Setenv("AUTHORITY_SET", "")
+	assert.Equal(t, "fallback", config.Env("AUTHORITY_SET", "fallback"), "empty treated as unset")
 }

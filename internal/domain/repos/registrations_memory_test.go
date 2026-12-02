@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/invopop/gobl.lookup/internal/domain/models"
-	"github.com/invopop/gobl.lookup/internal/domain/repos"
+	"github.com/invopop/gobl.authority/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/repos"
 )
 
 func TestMemoryStorePutGet(t *testing.T) {

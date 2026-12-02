@@ -1,6 +1,6 @@
 // Package delivery POSTs a signed envelope to a remote GOBL Net
 // inbox (e.g. the sender's own /.well-known/gobl/inbox) after the
-// lookup has countersigned it. The transport follows gobl/net's
+// authority has countersigned it. The transport follows gobl/net's
 // rules (spec §9): it refuses to dial addresses that are not globally
 // reachable (SSRF defense) and follows no redirects. The checks are
 // inlined here rather than imported from gobl/net (the helpers are

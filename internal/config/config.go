@@ -1,7 +1,7 @@
-// Package config defines the runtime configuration for the lookup
+// Package config defines the runtime configuration for the authority
 // service. Values are resolved from environment variables (the
 // mechanism the cluster uses to inject config and secrets) and may be
-// overridden by the command-line flags in cmd/gobl.lookup.
+// overridden by the command-line flags in cmd/gobl.authority.
 package config
 
 import (
@@ -24,7 +24,7 @@ import (
 // COUCHDB_* env vars — the cluster convention, so the password can be
 // injected from a secret separately). CouchURL, when set, wins.
 type Config struct {
-	// ConfigDir is the directory holding the lookup identity
+	// ConfigDir is the directory holding the authority identity
 	// (private.jwk + party.json + keys/).
 	ConfigDir string
 
@@ -42,10 +42,10 @@ type Config struct {
 
 	// HTTPPort is the port the serve command listens on.
 	HTTPPort int
-	// PublicBaseURL is the canonical https URL used to build
+	// LookupBaseURL is the canonical https URL used to build
 	// /parties/<uuid> discovery links. Empty defaults to
 	// https://<domain>.
-	PublicBaseURL string
+	LookupBaseURL string
 	// Verifiers lists the GOBL Net addresses of the verification
 	// providers this registry accepts: a registration needs a
 	// countersignature from one, which is named in its `verifier` claim.
@@ -69,10 +69,10 @@ func FromEnv() Config {
 		CouchPort:     Env("COUCHDB_PORT", "5984"),
 		CouchUsername: Env("COUCHDB_USERNAME", "admin"),
 		CouchPassword: Env("COUCHDB_PASSWORD", ""),
-		CouchDatabase: Env("COUCHDB_DATABASE", "gobl-lookup"),
+		CouchDatabase: Env("COUCHDB_DATABASE", "gobl-authority"),
 
 		HTTPPort:        httpPortFromEnv(),
-		PublicBaseURL:   Env("PUBLIC_BASE_URL", ""),
+		LookupBaseURL:   Env("LOOKUP_BASE_URL", ""),
 		Verifiers:       EnvList("VERIFIERS"),
 		ShutdownTimeout: 10 * time.Second,
 		JSONLogs:        EnvBool("LOG_JSON", false),

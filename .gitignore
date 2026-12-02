@@ -34,8 +34,8 @@ go.work.sum
 # Local mage Build output.
 /bin/
 
-# Local `go build ./cmd/gobl.lookup` output in the repo root.
-/gobl.lookup
+# Local `go build ./cmd/gobl.authority` output in the repo root.
+/gobl.authority
 
-# Local development scaffolding (gobl.lookup init --config-dir ./dev/...)
+# Local development scaffolding (gobl.authority init --config-dir ./dev/...)
 /dev/

@@ -12,22 +12,22 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/invopop/gobl.lookup/internal/domain/repos"
+	"github.com/invopop/gobl.authority/internal/domain/repos"
 )
 
 func TestInitRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	id, err := repos.InitIdentity(repos.ScaffoldOptions{
-		Domain:    net.Address("lookup.example"),
+		Domain:    net.Address("authority.example"),
 		ConfigDir: dir,
-		PartyName: "Lookup Service",
+		PartyName: "Authority Service",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, net.Address("lookup.example"), id.Address())
-	assert.Equal(t, cbc.URI("gobl:lookup.example"), id.URI())
+	assert.Equal(t, net.Address("authority.example"), id.Address())
+	assert.Equal(t, cbc.URI("gobl:authority.example"), id.URI())
 	assert.NotNil(t, id.PrivateKey)
 	assert.Len(t, id.PublicKeys, 1)
-	assert.Equal(t, "Lookup Service", id.Party.Name)
+	assert.Equal(t, "Authority Service", id.Party.Name)
 
 	// Reload from disk; should recover the same identity.
 	id2, err := repos.LoadIdentity(dir)
@@ -40,7 +40,7 @@ func TestInitRejectsExistingDir(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "marker"), []byte("hi"), 0o644))
 	_, err := repos.InitIdentity(repos.ScaffoldOptions{
-		Domain:    net.Address("lookup.example"),
+		Domain:    net.Address("authority.example"),
 		ConfigDir: dir,
 	})
 	require.Error(t, err)
@@ -51,7 +51,7 @@ func TestInitForceOverwrites(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "marker"), []byte("hi"), 0o644))
 	_, err := repos.InitIdentity(repos.ScaffoldOptions{
-		Domain:    net.Address("lookup.example"),
+		Domain:    net.Address("authority.example"),
 		ConfigDir: dir,
 		Force:     true,
 	})
@@ -93,7 +93,7 @@ func TestLoadAcceptsAnyKeyFilename(t *testing.T) {
 	// JWK content, so a deployment can mount it at a fixed path.
 	dir := t.TempDir()
 	id, err := repos.InitIdentity(repos.ScaffoldOptions{
-		Domain:    net.Address("lookup.example"),
+		Domain:    net.Address("authority.example"),
 		ConfigDir: dir,
 	})
 	require.NoError(t, err)
@@ -112,7 +112,7 @@ func TestLoadAcceptsAnyKeyFilename(t *testing.T) {
 func TestFindKey(t *testing.T) {
 	dir := t.TempDir()
 	id, err := repos.InitIdentity(repos.ScaffoldOptions{
-		Domain:    net.Address("lookup.example"),
+		Domain:    net.Address("authority.example"),
 		ConfigDir: dir,
 	})
 	require.NoError(t, err)
@@ -123,7 +123,7 @@ func TestFindKey(t *testing.T) {
 func TestJWKSContainsPublishedKeys(t *testing.T) {
 	dir := t.TempDir()
 	id, err := repos.InitIdentity(repos.ScaffoldOptions{
-		Domain:    net.Address("lookup.example"),
+		Domain:    net.Address("authority.example"),
 		ConfigDir: dir,
 	})
 	require.NoError(t, err)

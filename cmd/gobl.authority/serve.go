@@ -11,22 +11,22 @@ import (
 
 	"github.com/invopop/gobl"
 
-	"github.com/invopop/gobl.lookup/internal/config"
-	"github.com/invopop/gobl.lookup/internal/interfaces/web"
+	"github.com/invopop/gobl.authority/internal/config"
+	"github.com/invopop/gobl.authority/internal/interfaces/web"
 )
 
 func serveCmd() *cobra.Command {
 	cfg := config.FromEnv()
 	cmd := &cobra.Command{
 		Use:   "serve",
-		Short: "Start the lookup HTTP server",
+		Short: "Start the authority HTTP server",
 		Long: `Run the GOBL Net Authority server.  Loads the identity from
 --config-dir, connects to CouchDB, and serves the standard
 well-known endpoints plus /parties/<key> for public record
 lookups.
 
 Configuration is read from the environment (CONFIG_DIR, COUCHDB_*,
-PUBLIC_BASE_URL, HTTP_PORT/PORT); the flags below override it.
+LOOKUP_BASE_URL, HTTP_PORT/PORT); the flags below override it.
 
 NOTE: This v1 binary terminates HTTP only (no built-in TLS).
 Deploy behind a reverse proxy that handles TLS termination.`,
@@ -56,10 +56,10 @@ Deploy behind a reverse proxy that handles TLS termination.`,
 
 			errCh := make(chan error, 1)
 			go func() {
-				slog.Info("GOBL Lookup listening",
+				slog.Info("GOBL Authority listening",
 					"addr", addr,
 					"domain", string(setup.Identity().Address()),
-					"public_base_url", setup.PublicBaseURL(),
+					"lookup_base_url", setup.LookupBaseURL(),
 					"couchdb", cfg.CouchDBRedacted(),
 				)
 				errCh <- srv.ListenAndServe()
@@ -82,11 +82,11 @@ Deploy behind a reverse proxy that handles TLS termination.`,
 			}
 		},
 	}
-	cmd.Flags().StringVar(&cfg.ConfigDir, "config-dir", cfg.ConfigDir, "directory holding the lookup identity (env CONFIG_DIR)")
+	cmd.Flags().StringVar(&cfg.ConfigDir, "config-dir", cfg.ConfigDir, "directory holding the authority identity (env CONFIG_DIR)")
 	cmd.Flags().StringVar(&cfg.CouchURL, "couchdb", cfg.CouchURL, "full CouchDB URL, e.g. http://admin:pass@localhost:5984 (env COUCHDB_URL; overrides the COUCHDB_* parts)")
 	cmd.Flags().StringVar(&cfg.CouchDatabase, "couchdb-database", cfg.CouchDatabase, "CouchDB database name (env COUCHDB_DATABASE)")
 	cmd.Flags().IntVar(&cfg.HTTPPort, "http-port", cfg.HTTPPort, "HTTP listen port (env HTTP_PORT or PORT)")
-	cmd.Flags().StringVar(&cfg.PublicBaseURL, "public-base-url", cfg.PublicBaseURL, "canonical https URL used to build /parties/<uuid> links, defaults to https://<domain> (env PUBLIC_BASE_URL)")
+	cmd.Flags().StringVar(&cfg.LookupBaseURL, "lookup-base-url", cfg.LookupBaseURL, "canonical https URL used to build /parties/<uuid> links, defaults to https://<domain> (env LOOKUP_BASE_URL)")
 	cmd.Flags().StringSliceVar(&cfg.Verifiers, "verifiers", cfg.Verifiers, "accepted verification-provider addresses (env VERIFIERS, comma-separated)")
 	return cmd
 }

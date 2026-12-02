@@ -13,16 +13,16 @@ import (
 	"github.com/invopop/gobl/org"
 	"github.com/invopop/gobl/uuid"
 
-	"github.com/invopop/gobl.lookup/internal/domain/delivery"
-	"github.com/invopop/gobl.lookup/internal/domain/models"
-	"github.com/invopop/gobl.lookup/internal/domain/repos"
+	"github.com/invopop/gobl.authority/internal/domain/delivery"
+	"github.com/invopop/gobl.authority/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/repos"
 )
 
 // deliveryTimeout bounds a single outbound POST to a subject's inbox.
 const deliveryTimeout = 30 * time.Second
 
 // endorsementTTL is the lifetime of every Authority countersignature
-// this lookup issues, carried as the signed `exp` claim. Subjects
+// this authority issues, carried as the signed `exp` claim. Subjects
 // renew by re-registering before it passes; an unchanged party
 // renews with its current verifier.
 const endorsementTTL = 90 * 24 * time.Hour
@@ -37,14 +37,14 @@ type Registrations struct {
 	client        *goblnet.Client
 	sender        delivery.Sender
 	verifiers     map[goblnet.Address]bool
-	publicBaseURL string
+	lookupBaseURL string
 	log           *slog.Logger
 }
 
 // newRegistrations instantiates the registrations domain service. The
 // verifiers list is canonicalized into the set of provider addresses
 // whose countersignatures the registry accepts.
-func newRegistrations(store RegistrationStore, identity *Identity, client *goblnet.Client, sender delivery.Sender, verifiers []goblnet.Address, publicBaseURL string, log *slog.Logger) *Registrations {
+func newRegistrations(store RegistrationStore, identity *Identity, client *goblnet.Client, sender delivery.Sender, verifiers []goblnet.Address, lookupBaseURL string, log *slog.Logger) *Registrations {
 	accepted := make(map[goblnet.Address]bool, len(verifiers))
 	for _, v := range verifiers {
 		if canon, err := goblnet.ParseAddress(string(v)); err == nil {
@@ -57,19 +57,19 @@ func newRegistrations(store RegistrationStore, identity *Identity, client *gobln
 		client:        client,
 		sender:        sender,
 		verifiers:     accepted,
-		publicBaseURL: publicBaseURL,
+		lookupBaseURL: lookupBaseURL,
 		log:           log,
 	}
 }
 
 // Register processes a registration request: a delivery to this
-// lookup's inbox of the subject's party envelope. The subject is the
-// envelope's from address, confirmed by a signature for this lookup
+// authority's inbox of the subject's party envelope. The subject is the
+// envelope's from address, confirmed by a signature for this authority
 // with the subject's current key, a new key, or both (spec §7.3). It
 // resolves the subject's own GET /who to confirm the address serves an
 // identity, updates the subject's key lineage, and requires a
 // verification from an accepted provider binding a key in it: the
-// lookup registers only verified parties. It countersigns the
+// authority registers only verified parties. It countersigns the
 // envelope as the Authority, persists the record, and queues
 // asynchronous delivery back to the subject's inbox. The persisted
 // record is returned once stored; delivery happens in the background.
@@ -86,7 +86,7 @@ func (d *Registrations) Register(ctx context.Context, env *gobl.Envelope) (*mode
 			return nil, ErrUnavailable.WithMessage("could not reach the sender's key endpoint; retry later")
 		}
 		d.log.Warn("inbox.rejected", "reason", "verify_failed", "error", err.Error())
-		return nil, ErrUnauthorized.WithMessage("envelope is not signed by its sender for this lookup: %s", err.Error())
+		return nil, ErrUnauthorized.WithMessage("envelope is not signed by its sender for this authority: %s", err.Error())
 	}
 	sender, err := goblnet.ParseAddress(env.Head.From.Opaque())
 	if err != nil {
@@ -109,12 +109,12 @@ func (d *Registrations) Register(ctx context.Context, env *gobl.Envelope) (*mode
 		return nil, err
 	}
 
-	// Any signature claiming to be this lookup's must actually be one:
+	// Any signature claiming to be this authority's must actually be one:
 	// a renewal carries the previous countersignature, and a broken or
 	// forged copy means the envelope is not what was endorsed.
 	if err := d.verifyOwnSignatures(env); err != nil {
 		d.log.Warn("inbox.rejected", "reason", "own_signature_invalid", "caller", string(sender), "error", err.Error())
-		return nil, ErrUnauthorized.WithMessage("envelope carries an invalid countersignature claiming this lookup")
+		return nil, ErrUnauthorized.WithMessage("envelope carries an invalid countersignature claiming this authority")
 	}
 
 	if err := d.checkWho(ctx, sender); err != nil {
@@ -281,7 +281,7 @@ func inLineage(lineage []*models.LineageKey, jkt string) bool {
 }
 
 // dropRequestSignatures removes the subject's signatures for this
-// lookup: they confirmed the registration request and have served
+// authority: they confirmed the registration request and have served
 // their purpose (spec §5).
 func (d *Registrations) dropRequestSignatures(env *gobl.Envelope, sender goblnet.Address) {
 	sigs := env.Signatures[:0]
@@ -298,7 +298,7 @@ func (d *Registrations) dropRequestSignatures(env *gobl.Envelope, sender goblnet
 	env.Signatures = sigs
 }
 
-// verifyOwnSignatures checks every signature claiming this lookup's
+// verifyOwnSignatures checks every signature claiming this authority's
 // address against its own published keys. Returns an error when one
 // claims an unknown key or fails verification; envelopes without any
 // such signature (a first registration) pass untouched.
@@ -314,21 +314,21 @@ func (d *Registrations) verifyOwnSignatures(env *gobl.Envelope) error {
 		}
 		pub := d.identity.FindKey(sig.KeyID())
 		if pub == nil {
-			return fmt.Errorf("signature claims this lookup with unknown key %q", sig.KeyID())
+			return fmt.Errorf("signature claims this authority with unknown key %q", sig.KeyID())
 		}
 		if err := env.Head.Verify(sig, pub); err != nil {
-			return fmt.Errorf("signature claiming this lookup does not verify: %w", err)
+			return fmt.Errorf("signature claiming this authority does not verify: %w", err)
 		}
 	}
 	return nil
 }
 
-// stampDiscoveryLink replaces the lookup's discovery link on the
+// stampDiscoveryLink replaces the authority's discovery link on the
 // envelope: every earlier round's copy is stripped first, since
 // duplicate link keys fail envelope validation and links accumulate
 // as the same envelope returns for renewals and verification.
 func (d *Registrations) stampDiscoveryLink(env *gobl.Envelope) {
-	if d.publicBaseURL == "" || env.Head == nil {
+	if d.lookupBaseURL == "" || env.Head == nil {
 		return
 	}
 	links := make([]*head.Link, 0, len(env.Head.Links)+1)
@@ -341,7 +341,7 @@ func (d *Registrations) stampDiscoveryLink(env *gobl.Envelope) {
 	env.Head.Links = append(links, &head.Link{
 		Category: head.LinkCategoryKeyVerification,
 		Key:      "lookup",
-		URL:      d.publicBaseURL + "/parties/" + env.Head.UUID.String(),
+		URL:      d.lookupBaseURL + "/parties/" + env.Head.UUID.String(),
 	})
 }
 

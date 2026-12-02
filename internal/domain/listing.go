@@ -8,7 +8,7 @@ import (
 	"github.com/invopop/gobl/head"
 	"github.com/invopop/gobl/org"
 
-	"github.com/invopop/gobl.lookup/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/models"
 )
 
 // ListingKey is the envelope header meta key in which a registration
@@ -72,7 +72,7 @@ func (d *Registrations) PartyRecord(rec *models.Registration) *models.PartyRecor
 	return out
 }
 
-// countersignature returns the payload of the lookup's own
+// countersignature returns the payload of the authority's own
 // countersignature on env, or nil.
 func (d *Registrations) countersignature(env *gobl.Envelope) *head.SigningPayload {
 	self := d.identity.Address().String()

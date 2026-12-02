@@ -1,4 +1,4 @@
-// Package repos handles persistence for the lookup service: the
+// Package repos handles persistence for the authority service: the
 // CouchDB-backed (and in-memory, for tests) registration store and
 // the filesystem-backed identity loader. Following the house style,
 // repos exposes concrete structs and leaves interface definitions to

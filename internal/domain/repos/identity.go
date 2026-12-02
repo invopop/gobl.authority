@@ -14,16 +14,16 @@ import (
 	"github.com/invopop/gobl/net"
 	"github.com/invopop/gobl/org"
 
-	"github.com/invopop/gobl.lookup/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/models"
 )
 
 // The identity is loaded from and scaffolded onto disk. The on-disk
 // layout matches gobl.dev's node convention so operators get a
 // familiar mental model:
 //
-//	~/.config/gobl.lookup/
+//	~/.config/gobl.authority/
 //	├── private.jwk        active signing key (mode 0600)
-//	├── party.json         lookup's own org.Party (served at /who)
+//	├── party.json         authority's own org.Party (served at /who)
 //	└── keys/<kid>.json    each published JWK (served at /keys/<kid>)
 const (
 	PrivateKeyFile = "private.jwk"
