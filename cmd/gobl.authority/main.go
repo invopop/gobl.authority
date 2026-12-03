@@ -1,8 +1,8 @@
-// gobl.authority is the GOBL Net Authority registry service. It
-// accepts party registrations on the standard `/inbox` endpoint,
-// countersigns the envelope as a registration Authority, and
-// posts the result back to the sender's own `/inbox`. The
-// registry is backed by CouchDB.
+// gobl.authority is the GOBL Net Authority service. It accepts
+// envelopes from attested subjects on the standard `/inbox` endpoint,
+// countersigns them as a registration authority, and delivers the
+// countersignature back to the subject's own `/inbox`. It is backed by
+// CouchDB.
 package main
 
 import (
@@ -56,6 +56,8 @@ func rootCmd() *cobra.Command {
 		"emit logs as structured JSON on stderr (env LOG_JSON)")
 	cmd.AddCommand(initCmd())
 	cmd.AddCommand(serveCmd())
+	cmd.AddCommand(withdrawCmd())
+	cmd.AddCommand(restoreCmd())
 	cmd.AddCommand(versionCmd())
 	return cmd
 }

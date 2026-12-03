@@ -24,18 +24,15 @@ func initCmd() *cobra.Command {
 	opts := &initOpts{}
 	cmd := &cobra.Command{
 		Use:   "init <domain>",
-		Short: "Scaffold a new authority identity (keypair + party.json)",
-		Long: `Generate an ES256 keypair and a party.json template for a new
-authority deployment.  The on-disk layout matches gobl.dev's node
-convention:
+		Short: "Scaffold a new authority identity (party.json)",
+		Long: `Write a party.json template for a new authority deployment:
 
   <config-dir>/
-    private.jwk
     party.json
-    keys/<kid>.json
 
-After init, run "gobl.authority serve" pointing at the same
---config-dir to start the registry.`,
+The party is served at /who, and its gobl: endpoint is the authority's
+address. Signing keys are not part of it: "gobl.authority serve" makes
+its own.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			domain, err := net.ParseAddress(args[0])
@@ -46,7 +43,7 @@ After init, run "gobl.authority serve" pointing at the same
 			if dir == "" {
 				dir = defaultConfigDir(string(domain))
 			}
-			id, err := repos.InitIdentity(repos.ScaffoldOptions{
+			_, err = repos.InitIdentity(repos.ScaffoldOptions{
 				Domain:    domain,
 				ConfigDir: dir,
 				Force:     opts.force,
@@ -58,7 +55,6 @@ After init, run "gobl.authority serve" pointing at the same
 			slog.Info("initialised authority identity",
 				"domain", string(domain),
 				"config_dir", dir,
-				"kid", id.PrivateKey.ID(),
 			)
 			_, _ = fmt.Fprintf(stdOut(cmd), "authority identity created at %s\n", dir)
 			return nil

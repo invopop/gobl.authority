@@ -10,7 +10,7 @@ import (
 // whoCacheControl allows the authenticated caller to cache its party
 // envelope briefly; the response is signed for the requester so it
 // must not land in shared caches. The TTL bounds how quickly key or
-// party changes are observed by verifiers.
+// party changes are observed by receivers.
 const whoCacheControl = "private, max-age=300"
 
 // handleWho serves the authority's identity to an authenticated
@@ -21,7 +21,7 @@ func handleWho(s *domain.Setup, log *slog.Logger) http.HandlerFunc {
 		body, err := s.Identity().PartyEnvelope(requesterFrom(r.Context()))
 		if err != nil {
 			log.Error("who.sign_failed", "error", err.Error())
-			http.Error(w, "could not prepare identity", http.StatusInternalServerError)
+			writeError(w, err)
 			return
 		}
 		log.Info("who.served", "requester", string(requesterFrom(r.Context())))

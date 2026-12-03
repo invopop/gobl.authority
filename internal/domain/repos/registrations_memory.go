@@ -7,7 +7,6 @@ import (
 	"sync"
 
 	"github.com/invopop/gobl/net"
-	"github.com/invopop/gobl/uuid"
 
 	"github.com/invopop/gobl.authority/internal/domain/models"
 )
@@ -58,21 +57,6 @@ func (m *MemoryRegistrations) Get(_ context.Context, address net.Address) (*mode
 	}
 	clone := *r
 	return &clone, nil
-}
-
-// GetByUUID returns the record whose IncomingEnvelopeUUID matches, or
-// ErrNotFound.
-func (m *MemoryRegistrations) GetByUUID(_ context.Context, id uuid.UUID) (*models.Registration, error) {
-	target := id.String()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, r := range m.records {
-		if r.IncomingEnvelopeUUID.String() == target {
-			clone := *r
-			return &clone, nil
-		}
-	}
-	return nil, ErrNotFound
 }
 
 // newRev generates an opaque revision string. Format mirrors

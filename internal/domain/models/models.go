@@ -1,4 +1,4 @@
 // Package models defines the data structures persisted and exchanged
-// by the authority service: the per-address Registration record and the
-// service's own Identity (signing key, party, published keys).
+// by the authority service: the Registration kept for each address, the
+// public keys the service has published, and its own Identity.
 package models

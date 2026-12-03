@@ -14,12 +14,10 @@ func TestFromEnvReadsCouchParts(t *testing.T) {
 	t.Setenv("COUCHDB_USERNAME", "authority")
 	t.Setenv("COUCHDB_PASSWORD", "s3cr3t/p@ss")
 	t.Setenv("COUCHDB_DATABASE", "gobl-authority")
-	t.Setenv("LOOKUP_BASE_URL", "https://authority.example")
 
 	cfg := config.FromEnv()
 	assert.Equal(t, "/etc/authority", cfg.ConfigDir)
 	assert.Equal(t, "gobl-authority", cfg.CouchDatabase)
-	assert.Equal(t, "https://authority.example", cfg.LookupBaseURL)
 
 	// Assembled URL uses the defaults for scheme/port and encodes the
 	// password's special characters.

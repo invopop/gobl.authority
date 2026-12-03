@@ -4,20 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/invopop/gobl"
+	"github.com/invopop/gobl/cal"
 	"github.com/invopop/gobl/cbc"
 	"github.com/invopop/gobl/dsig"
 	"github.com/invopop/gobl/head"
 	goblnet "github.com/invopop/gobl/net"
+	"github.com/invopop/gobl/note"
 	"github.com/invopop/gobl/org"
 	"github.com/invopop/gobl/tax"
 	"github.com/stretchr/testify/assert"
@@ -29,282 +31,195 @@ import (
 	"github.com/invopop/gobl.authority/internal/interfaces/web"
 )
 
-// mockFetcher serves a map[url]bytes, with optional per-URL errors.
-// Used by the goblnet.Client the domain uses to verify incoming
-// envelopes and resolve sender identities.
+const (
+	authAddr = goblnet.Address("authority.example")
+	subAddr  = goblnet.Address("alice.example")
+	attAddr  = goblnet.Address("attest.example")
+	bobAddr  = goblnet.Address("bob.example")
+)
+
+// The signing key service is shared by every test: a key is usable
+// only from the second after it is made.
+var (
+	keysOnce  sync.Once
+	keyStore  = repos.NewMemoryKeys()
+	keyring   *domain.Keys
+	keyringOK error
+)
+
+type stamper struct{}
+
+func (stamper) Stamp(context.Context, []byte) ([]byte, time.Time, error) {
+	return []byte("token"), time.Now(), nil
+}
+
+func sharedKeys(t *testing.T) *domain.Keys {
+	t.Helper()
+	keysOnce.Do(func() {
+		keyring = domain.NewKeys(keyStore, stamper{}, discardLogger(), domain.WithKeyLead(0))
+		keyringOK = keyring.Issue(context.Background())
+		for keyringOK == nil && !keyring.Ready() {
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	require.NoError(t, keyringOK)
+	return keyring
+}
+
+// mockFetcher serves the keys of the test participants, and the
+// authority's own from its key store.
 type mockFetcher struct {
 	data map[string][]byte
 	errs map[string]error
 }
 
-func (m *mockFetcher) Fetch(_ context.Context, url string, _ http.Header) ([]byte, error) {
+func (m *mockFetcher) Fetch(ctx context.Context, url string, _ http.Header) ([]byte, error) {
 	if err, ok := m.errs[url]; ok {
 		return nil, err
 	}
 	if d, ok := m.data[url]; ok {
 		return d, nil
 	}
+	if kid, ok := strings.CutPrefix(url, authAddr.KeyURL("")); ok {
+		if key, err := keyStore.Get(ctx, kid); err == nil {
+			return json.Marshal(key.Key)
+		}
+	}
 	return nil, goblnet.ErrFetchFailed
 }
 
-func (m *mockFetcher) Post(_ context.Context, _ string, _ []byte) error {
+func (m *mockFetcher) Post(context.Context, string, []byte) error {
 	return goblnet.ErrFetchFailed
 }
 
-// mockSender records send attempts. By default it succeeds; set `err`
-// to make Send fail.
+// mockSender records the envelopes the authority delivers.
 type mockSender struct {
 	mu   sync.Mutex
-	sent []sentEnvelope
+	sent []*gobl.Envelope
 	err  error
 }
 
-type sentEnvelope struct {
-	to  goblnet.Address
-	env *gobl.Envelope
-}
-
-func (m *mockSender) Send(_ context.Context, addr goblnet.Address, env *gobl.Envelope) error {
+func (m *mockSender) Send(_ context.Context, env *gobl.Envelope) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.sent = append(m.sent, sentEnvelope{to: addr, env: env})
+	m.sent = append(m.sent, env)
 	return m.err
 }
 
-func (m *mockSender) records() []sentEnvelope {
+func (m *mockSender) count() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make([]sentEnvelope, len(m.sent))
-	copy(out, m.sent)
-	return out
+	return len(m.sent)
 }
 
 func discardLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// fixture spins up an authority identity in a tempdir + an in-memory
-// registry + a mock fetcher that serves the subject's published key
-// and its GET /who identity. Returns everything the inbox test needs
-// to POST a registration.
 type fixture struct {
-	t         *testing.T
-	identity  *models.Identity
-	subject   *dsig.PrivateKey
-	subAddr   goblnet.Address
-	verifier  *dsig.PrivateKey
-	verifAddr goblnet.Address
-	fetcher   *mockFetcher
-	registry  *repos.MemoryRegistrations
-	sender    *mockSender
-	mux       http.Handler
-	accepted  int
+	t        *testing.T
+	subject  *dsig.PrivateKey
+	attestor *dsig.PrivateKey
+	fetcher  *mockFetcher
+	client   *goblnet.Client
+	registry *repos.MemoryRegistrations
+	sender   *mockSender
+	setup    *domain.Setup
+	mux      http.Handler
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	dir := t.TempDir()
-	identity, err := repos.InitIdentity(repos.ScaffoldOptions{
-		Domain:    goblnet.Address("authority.example"),
-		ConfigDir: dir,
-	})
-	require.NoError(t, err)
-
-	subKey := dsig.NewES256Key()
-	pub, _ := json.Marshal(subKey.Public())
-
-	subAddr := goblnet.Address("alice.example")
-	verifKey := dsig.NewES256Key()
-	verifPub, _ := json.Marshal(verifKey.Public())
-	verifAddr := goblnet.Address("verify.example")
-	fetcher := &mockFetcher{
-		data: map[string][]byte{
-			subAddr.KeyURL(subKey.ID()):     pub,
-			verifAddr.KeyURL(verifKey.ID()): verifPub,
-		},
-		errs: map[string]error{},
+	f := &fixture{
+		t:        t,
+		subject:  dsig.NewES256Key(),
+		attestor: dsig.NewES256Key(),
+		fetcher:  &mockFetcher{data: map[string][]byte{}, errs: map[string]error{}},
+		registry: repos.NewMemoryRegistrations(),
+		sender:   &mockSender{},
 	}
-	client := goblnet.NewClient(goblnet.WithFetcher(fetcher), goblnet.WithIdentity(identity.Address(), identity.PrivateKey))
-	reg := repos.NewMemoryRegistrations()
-	send := &mockSender{}
-
-	setup := domain.New(domain.Deps{
-		Identity:      identity,
-		Registrations: reg,
-		Client:        client,
-		Sender:        send,
-		Verifiers:     []goblnet.Address{verifAddr},
-		LookupBaseURL: "https://authority.example",
+	f.publish(subAddr, f.subject)
+	f.publish(attAddr, f.attestor)
+	// The client stands in for a receiver trusting the authority, too.
+	f.client = goblnet.NewClient(goblnet.WithFetcher(f.fetcher), goblnet.WithAuthorities(authAddr), goblnet.WithKeyCacheTTL(0))
+	f.setup = domain.New(domain.Deps{
+		Identity: &models.Identity{
+			Domain: authAddr,
+			Party:  &org.Party{Name: "Authority", Endpoints: []*org.Endpoint{{URI: authAddr.URI()}}},
+		},
+		Keys:          sharedKeys(t),
+		Registrations: f.registry,
+		Client:        f.client,
+		Sender:        f.sender,
+		Attestors:     []goblnet.Address{attAddr},
 		Logger:        discardLogger(),
 	})
-	mux := web.NewMux(setup, discardLogger())
-	f := &fixture{t: t, identity: identity, subject: subKey, subAddr: subAddr, verifier: verifKey, verifAddr: verifAddr, fetcher: fetcher, registry: reg, sender: send, mux: mux}
-	// The registration flow resolves the sender's own GET /who, so the
-	// fixture serves the subject's identity, signed for the authority.
-	who, _ := json.Marshal(f.request(f.party(), f.subject))
-	fetcher.data[subAddr.WhoURL()] = who
+	f.mux = web.NewMux(f.setup, discardLogger())
 	return f
 }
 
-// party returns a fresh party document for the subject.
-func (f *fixture) party() *org.Party {
-	return &org.Party{Name: "Alice"}
-}
-
-// request envelopes party as a registration request from the subject
-// to the authority, signed with each of keys, and countersigned by the
-// fixture verifier binding the first.
-func (f *fixture) request(party *org.Party, keys ...*dsig.PrivateKey) *gobl.Envelope {
-	f.t.Helper()
-	env := f.unverified(party, keys...)
-	f.counterSignAsVerifier(env, keys[0])
-	return env
-}
-
-// unverified is request without the verifier's countersignature.
-func (f *fixture) unverified(party *org.Party, keys ...*dsig.PrivateKey) *gobl.Envelope {
-	f.t.Helper()
-	env, err := gobl.Envelop(party)
-	require.NoError(f.t, err)
-	f.signRequest(env, keys...)
-	return env
-}
-
-// signRequest signs env from the subject to the authority with each of
-// keys, publishing each key at the subject's address. Two keys sign a
-// key change from the first to the second.
-func (f *fixture) signRequest(env *gobl.Envelope, keys ...*dsig.PrivateKey) {
-	f.t.Helper()
-	for _, k := range keys {
-		f.publish(k)
-	}
-	if len(keys) == 2 {
-		require.NoError(f.t, goblnet.SignKeyChange(env, keys[0], keys[1], f.subAddr, f.identity.Address()))
-		return
-	}
-	for _, k := range keys {
-		require.NoError(f.t, goblnet.Sign(env, k, f.subAddr, f.identity.Address()))
-	}
-}
-
-// signRequestAt adds a confirming signature by key from the subject to
-// the authority made at iat, naming successor if not nil.
-func (f *fixture) signRequestAt(env *gobl.Envelope, key *dsig.PrivateKey, iat time.Time, successor *dsig.PrivateKey) {
-	f.t.Helper()
-	f.publish(key)
-	p := &head.SigningPayload{
-		UUID: env.Head.UUID, Digest: env.Head.Digest,
-		Iss: f.subAddr.String(), Aud: f.identity.Address().String(), IssuedAt: iat.Unix(),
-	}
-	if successor != nil {
-		p.Confirmation = &head.Confirmation{JKT: successor.JKT()}
-	}
-	sig, err := dsig.NewSignature(key, p)
-	require.NoError(f.t, err)
-	env.Signatures = append(env.Signatures, sig)
-}
-
-// publish serves key at the subject's key endpoint.
-func (f *fixture) publish(key *dsig.PrivateKey) {
+func (f *fixture) publish(addr goblnet.Address, key *dsig.PrivateKey) {
 	pub, _ := json.Marshal(key.Public())
-	f.fetcher.data[f.subAddr.KeyURL(key.ID())] = pub
+	f.fetcher.data[addr.KeyURL(key.ID())] = pub
 }
 
-// register POSTs env to the authority's inbox and returns the status.
-func (f *fixture) register(env *gobl.Envelope) int {
+// party returns the subject's party envelope, attested by the fixture
+// attestor.
+func (f *fixture) party() *gobl.Envelope {
+	f.t.Helper()
+	env := f.envelop(&org.Party{
+		Name:  "Alice",
+		TaxID: &tax.Identity{Country: "ES", Code: "B98602642"},
+	})
+	require.NoError(f.t, goblnet.Countersign(env, f.attestor, attAddr, subAddr))
+	return env
+}
+
+func (f *fixture) envelop(doc any) *gobl.Envelope {
+	f.t.Helper()
+	env, err := gobl.Envelop(doc)
+	require.NoError(f.t, err)
+	return env
+}
+
+// request returns the header of env signed by the subject for the
+// authority, as it is delivered to be countersigned.
+func (f *fixture) request(env *gobl.Envelope) *gobl.Envelope {
+	f.t.Helper()
+	req := goblnet.HeaderOnly(env)
+	require.NoError(f.t, goblnet.Sign(req, f.subject, subAddr, authAddr))
+	return req
+}
+
+// post delivers env to the authority's inbox and returns the status.
+func (f *fixture) post(env *gobl.Envelope) int {
 	f.t.Helper()
 	body, err := json.Marshal(env)
 	require.NoError(f.t, err)
 	resp := f.do(http.MethodPost, goblnet.InboxPath, body, "")
 	defer resp.Body.Close() //nolint:errcheck
-	if resp.StatusCode == http.StatusAccepted {
-		f.accepted++
-	}
 	return resp.StatusCode
 }
 
-// record returns the stored registration for the subject.
+// delivered waits for the authority's nth delivery and returns it.
+func (f *fixture) delivered(n int) *gobl.Envelope {
+	f.t.Helper()
+	require.Eventually(f.t, func() bool { return f.sender.count() >= n }, 2*time.Second, 5*time.Millisecond)
+	f.sender.mu.Lock()
+	defer f.sender.mu.Unlock()
+	return f.sender.sent[n-1]
+}
+
 func (f *fixture) record() *models.Registration {
 	f.t.Helper()
-	rec, err := f.registry.Get(context.Background(), f.subAddr)
+	rec, err := f.registry.Get(context.Background(), subAddr)
 	require.NoError(f.t, err)
 	return rec
 }
 
-// counterSignAsVerifier stamps the fixture verifier's countersignature
-// for the subject onto env, binding key, as a provider would after
-// completing its checks.
-func (f *fixture) counterSignAsVerifier(env *gobl.Envelope, key *dsig.PrivateKey) {
-	f.t.Helper()
-	opts := []head.SignOption{
-		head.WithIssuer(f.verifAddr.String()),
-		head.WithAudience(f.subAddr.String()),
-		head.WithExpiration(time.Now().Add(365 * 24 * time.Hour)),
-	}
-	if key != nil {
-		opts = append(opts, head.WithConfirmation(key.JKT()))
-	}
-	require.NoError(f.t, env.Sign(f.verifier, opts...))
-}
-
-// authority returns the payload of the authority's countersignature on env.
-func (f *fixture) authority(env *gobl.Envelope) *head.SigningPayload {
-	f.t.Helper()
-	for _, sig := range env.Signatures {
-		p, err := head.SignedPayload(sig)
-		require.NoError(f.t, err)
-		if p.Iss == f.identity.Address().String() {
-			return p
-		}
-	}
-	f.t.Fatal("no authority countersignature")
-	return nil
-}
-
-// renewal returns the envelope the authority delivered to the subject,
-// signed again as a request to the authority with keys.
-func (f *fixture) renewal(keys ...*dsig.PrivateKey) *gobl.Envelope {
-	f.t.Helper()
-	sent := f.waitForDeliveries(f.accepted)
-	require.Len(f.t, sent, f.accepted)
-	data, err := json.Marshal(sent[len(sent)-1].env)
-	require.NoError(f.t, err)
-	env := new(gobl.Envelope)
-	require.NoError(f.t, json.Unmarshal(data, env))
-	f.signRequest(env, keys...)
-	return env
-}
-
-// partyRecord GETs path and decodes the public party record.
-func (f *fixture) partyRecord(path string) *models.PartyRecord {
-	f.t.Helper()
-	resp := f.get(path)
-	defer resp.Body.Close() //nolint:errcheck
-	require.Equal(f.t, http.StatusOK, resp.StatusCode)
-	out := new(models.PartyRecord)
-	require.NoError(f.t, json.NewDecoder(resp.Body).Decode(out))
-	return out
-}
-
-// waitForDeliveries spins until the mock sender records n deliveries
-// or two seconds pass. The inbox handler delivers async so the POST
-// returns immediately.
-func (f *fixture) waitForDeliveries(n int) []sentEnvelope {
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if got := f.sender.records(); len(got) >= n {
-			return got
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	return f.sender.records()
-}
-
-// bearer mints a request token from the subject for the authority, as
-// any conforming client would attach to a who request.
 func (f *fixture) bearer() string {
 	f.t.Helper()
-	token, err := goblnet.NewToken(f.subject, f.subAddr, f.identity.Address(), 0)
+	token, err := goblnet.NewToken(f.subject, subAddr, authAddr)
 	require.NoError(f.t, err)
 	return "Bearer " + token
 }
@@ -313,17 +228,9 @@ func (f *fixture) get(path string) *http.Response {
 	return f.do(http.MethodGet, path, nil, f.bearer())
 }
 
-// do performs a request with an explicit Authorization value; empty
-// auth sends the request bare.
 func (f *fixture) do(method, path string, body []byte, auth string) *http.Response {
 	f.t.Helper()
-	var req *http.Request
-	if body != nil {
-		req = httptest.NewRequest(method, path, bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-	} else {
-		req = httptest.NewRequest(method, path, nil)
-	}
+	req := httptest.NewRequest(method, path, bytes.NewReader(body))
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
 	}
@@ -332,548 +239,313 @@ func (f *fixture) do(method, path string, body []byte, auth string) *http.Respon
 	return rec.Result()
 }
 
-func TestInboxAcceptsRegistration(t *testing.T) {
+func TestRegistration(t *testing.T) {
+	ctx := context.Background()
 	f := newFixture(t)
-	env := f.request(f.party(), f.subject)
-	require.Equal(t, http.StatusAccepted, f.register(env), "no request token is needed")
+	env := f.party()
 
-	// Delivery happens asynchronously and the mock sender is instant,
-	// so the record may already have advanced to delivered.
+	require.Equal(t, http.StatusAccepted, f.post(f.request(env)))
+
 	rec := f.record()
-	assert.Contains(t, []models.Status{models.StatusCountersigned, models.StatusDelivered}, rec.Status)
-	assert.Equal(t, f.verifAddr, rec.Verifier)
-	assert.NotNil(t, rec.VerifiedAt)
-	require.Len(t, rec.Lineage, 1)
-	assert.Equal(t, f.subject.JKT(), rec.Lineage[0].JKT)
-	assert.Equal(t, f.subject.ID(), rec.Lineage[0].KID)
+	assert.Equal(t, attAddr, rec.Attestor)
+	assert.WithinDuration(t, time.Now(), rec.AttestedAt, 5*time.Second)
+	assert.Nil(t, rec.Listing)
 
-	// The request signature is dropped; the authority's countersignature
-	// addresses the envelope back to the subject.
-	out := rec.CountersignedEnvelope
-	require.Len(t, out.Signatures, 2, "verifier + authority")
-	assert.Equal(t, f.identity.Address().URI(), out.Head.From)
-	assert.Equal(t, f.subAddr.URI(), out.Head.To)
-	p := f.authority(out)
-	assert.Equal(t, f.subAddr.String(), p.Aud)
-	require.NotNil(t, p.Confirmation)
-	assert.Equal(t, f.subject.JKT(), p.Confirmation.JKT)
-	assert.Equal(t, f.verifAddr.String(), p.Verifier)
-	assert.Greater(t, p.ExpiresAt, time.Now().Add(89*24*time.Hour).Unix())
-	assert.LessOrEqual(t, p.ExpiresAt, time.Now().Add(90*24*time.Hour).Unix())
+	// The authority delivers the header back to the subject with its
+	// countersignature and a signature confirming the delivery.
+	out := f.delivered(1)
+	assert.Nil(t, out.Document)
+	assert.Equal(t, env.Head.UUID, out.Head.UUID)
+	assert.Equal(t, env.Head.Digest, out.Head.Digest)
+	require.Len(t, out.Signatures, 2)
+	require.NoError(t, f.client.VerifyHeaderDelivery(ctx, out, subAddr))
+	var counter *head.SigningPayload
+	for _, sig := range out.Signatures {
+		p, err := head.SignedPayload(sig)
+		require.NoError(t, err)
+		if p.Sub != "" {
+			counter = p
+		}
+	}
+	require.NotNil(t, counter)
+	assert.Equal(t, authAddr.String(), counter.Iss)
+	assert.Equal(t, subAddr.String(), counter.Sub)
+	assert.Equal(t, attAddr.String(), counter.Att)
+	assert.Empty(t, counter.Aud)
 
-	// Discovery link stamped on the (mutable) header.
-	require.NotEmpty(t, out.Head.Links)
-	link := out.Head.Links[0]
-	assert.Equal(t, head.LinkCategoryKeyVerification, link.Category)
-	assert.Equal(t, cbc.Key("lookup"), link.Key)
-	assert.Contains(t, link.URL, env.Head.UUID.String())
-
-	sent := f.waitForDeliveries(1)
-	require.Len(t, sent, 1)
-	assert.Equal(t, f.subAddr, sent[0].to)
-	assert.Equal(t, env.Head.UUID, sent[0].env.Head.UUID)
-
-	// The delivered envelope is a valid GOBL Net delivery to the
-	// subject, endorsed by the authority for the subject's key.
-	authorityPub, _ := json.Marshal(f.identity.PrivateKey.Public())
-	f.fetcher.data[f.identity.Address().KeyURL(f.identity.PrivateKey.ID())] = authorityPub
-	c := goblnet.NewClient(goblnet.WithFetcher(f.fetcher))
-	require.NoError(t, c.VerifyDelivery(context.Background(), sent[0].env, f.subAddr))
+	// The subject adds the countersignature to its party envelope, and
+	// a receiver trusting the authority finds it verified.
+	require.NoError(t, goblnet.AddCountersignatures(env, out))
+	require.NoError(t, goblnet.Sign(env, f.subject, subAddr, bobAddr))
+	end, err := f.client.VerifyEndorsement(ctx, env)
+	require.NoError(t, err)
+	assert.Equal(t, authAddr, end.Authority)
+	assert.Equal(t, attAddr, end.Attestor)
 }
 
-func TestInboxRejectsRequests(t *testing.T) {
+func TestRegistrationWithDocument(t *testing.T) {
 	f := newFixture(t)
-	other := dsig.NewES256Key()
+	env := f.party()
+	require.NoError(t, goblnet.Sign(env, f.subject, subAddr, authAddr))
+	require.Equal(t, http.StatusAccepted, f.post(env))
+	assert.Nil(t, f.delivered(1).Document)
+}
 
-	t.Run("not a party", func(t *testing.T) {
-		env, err := gobl.Envelop(&org.Inbox{Code: "x"})
-		require.NoError(t, err)
-		f.signRequest(env, f.subject)
-		assert.Equal(t, http.StatusUnprocessableEntity, f.register(env))
-	})
+func TestRenewalUsesTheKeptAttestation(t *testing.T) {
+	f := newFixture(t)
+	env := f.party()
+	require.Equal(t, http.StatusAccepted, f.post(f.request(env)))
+	first := f.record()
 
-	t.Run("signed by an unpublished key", func(t *testing.T) {
-		env, err := gobl.Envelop(f.party())
-		require.NoError(t, err)
-		require.NoError(t, goblnet.Sign(env, other, f.subAddr, f.identity.Address()))
-		assert.Equal(t, http.StatusUnauthorized, f.register(env))
-	})
+	// The attestor's key ends: its attestation was seen while the key
+	// was valid, and still counts.
+	delete(f.fetcher.data, attAddr.KeyURL(f.attestor.ID()))
+	require.Equal(t, http.StatusAccepted, f.post(f.request(env)))
+	assert.Equal(t, first.Rev, f.record().Rev, "an unchanged record is not written again")
+	f.delivered(2)
+}
 
-	t.Run("signed for another audience", func(t *testing.T) {
-		env, err := gobl.Envelop(f.party())
-		require.NoError(t, err)
-		require.NoError(t, goblnet.Sign(env, f.subject, f.subAddr, "someone.example"))
-		env.Head.To = f.identity.Address().URI()
-		assert.Equal(t, http.StatusUnauthorized, f.register(env))
-	})
+func TestRecordOfAnotherDocument(t *testing.T) {
+	ctx := context.Background()
+	f := newFixture(t)
+	doc := f.envelop(&note.Message{Content: "Hello"})
 
-	t.Run("addressed to another participant", func(t *testing.T) {
-		env, err := gobl.Envelop(f.party())
-		require.NoError(t, err)
-		require.NoError(t, goblnet.Sign(env, f.subject, f.subAddr, "someone.example"))
-		assert.Equal(t, http.StatusUnauthorized, f.register(env))
-	})
+	// An unregistered subject is refused.
+	require.Equal(t, http.StatusForbidden, f.post(f.request(doc)))
 
-	t.Run("from naming another address", func(t *testing.T) {
-		env := f.request(f.party(), f.subject)
-		env.Head.From = "gobl:victim.example"
-		assert.Equal(t, http.StatusUnauthorized, f.register(env))
-	})
+	require.Equal(t, http.StatusAccepted, f.post(f.request(f.party())))
+	require.Equal(t, http.StatusAccepted, f.post(f.request(doc)))
+	require.NoError(t, goblnet.AddCountersignatures(doc, f.delivered(2)))
 
-	t.Run("oversized body", func(t *testing.T) {
-		resp := f.do(http.MethodPost, goblnet.InboxPath, bytes.Repeat([]byte("a"), (1<<20)+1024), "")
-		defer resp.Body.Close() //nolint:errcheck
-		assert.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
-	})
+	rec, err := f.client.VerifyRecord(ctx, doc)
+	require.NoError(t, err)
+	assert.Equal(t, authAddr, rec.Authority)
+	assert.Equal(t, subAddr, rec.Subject)
+	assert.Equal(t, attAddr, rec.Attestor)
+	assert.Equal(t, 24*time.Hour, rec.NotAfter.Sub(rec.NotBefore))
+	assert.NotEmpty(t, rec.Timestamp)
+	assert.NotEmpty(t, rec.Imprint)
+}
 
-	t.Run("malformed JSON", func(t *testing.T) {
-		resp := f.do(http.MethodPost, goblnet.InboxPath, []byte("not json"), "")
-		defer resp.Body.Close() //nolint:errcheck
+func TestInboxRejects(t *testing.T) {
+	t.Run("invalid JSON", func(t *testing.T) {
+		f := newFixture(t)
+		resp := f.do(http.MethodPost, goblnet.InboxPath, []byte("{"), "")
 		assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	})
-
-	t.Run("forged countersignature claiming the authority", func(t *testing.T) {
-		env := f.request(f.party(), f.subject)
-		require.NoError(t, env.Sign(other,
-			head.WithIssuer(f.identity.Address().String()),
-			head.WithAudience(f.subAddr.String())))
-		assert.Equal(t, http.StatusUnauthorized, f.register(env))
-	})
-
-	_, err := f.registry.Get(context.Background(), f.subAddr)
-	assert.ErrorIs(t, err, repos.ErrNotFound, "nothing was registered")
-}
-
-func TestKeyLineage(t *testing.T) {
-	t.Run("renewal with the current key keeps the lineage", func(t *testing.T) {
+	t.Run("no header", func(t *testing.T) {
 		f := newFixture(t)
-		require.Equal(t, http.StatusAccepted, f.register(f.request(f.party(), f.subject)))
-		first := f.record().Lineage
-
-		require.Equal(t, http.StatusAccepted, f.register(f.renewal(f.subject)))
-		rec := f.record()
-		assert.Equal(t, first, rec.Lineage)
-		require.Len(t, rec.CountersignedEnvelope.Signatures, 2, "request signature dropped, own countersignature superseded")
-		assert.Equal(t, 1, linkCount(rec.CountersignedEnvelope), "restamped, not duplicated")
-		require.NoError(t, rec.CountersignedEnvelope.Validate())
+		assert.Equal(t, http.StatusUnprocessableEntity, f.post(new(gobl.Envelope)))
 	})
-
-	t.Run("rollover signed with both keys keeps the verifier", func(t *testing.T) {
+	t.Run("unsigned", func(t *testing.T) {
 		f := newFixture(t)
-		env := f.request(f.party(), f.subject)
-		require.Equal(t, http.StatusAccepted, f.register(env))
-		require.Equal(t, f.verifAddr, f.record().Verifier)
-
-		next := dsig.NewES256Key()
-		require.Equal(t, http.StatusAccepted, f.register(f.renewal(f.subject, next)))
-		rec := f.record()
-		require.Len(t, rec.Lineage, 2)
-		assert.Equal(t, f.subject.JKT(), rec.Lineage[0].JKT)
-		assert.Equal(t, next.JKT(), rec.Lineage[1].JKT)
-		assert.Equal(t, f.verifAddr, rec.Verifier, "the verification binds a key in the lineage")
-		p := f.authority(rec.CountersignedEnvelope)
-		assert.Equal(t, next.JKT(), p.Confirmation.JKT)
-		assert.Equal(t, f.verifAddr.String(), p.Verifier)
-
-		// And on to a third key, signed with the second.
-		third := dsig.NewES256Key()
-		require.Equal(t, http.StatusAccepted, f.register(f.renewal(next, third)))
-		rec = f.record()
-		require.Len(t, rec.Lineage, 3)
-		assert.Equal(t, f.verifAddr, rec.Verifier)
-
-		// A key bound before cannot become current again.
-		assert.Equal(t, http.StatusUnprocessableEntity, f.register(f.renewal(third, f.subject)))
-		assert.Equal(t, third.JKT(), f.record().CurrentKey().JKT)
+		assert.Equal(t, http.StatusUnauthorized, f.post(goblnet.HeaderOnly(f.party())))
 	})
-
-	t.Run("a replayed request cannot change the key", func(t *testing.T) {
-		// A new holder of the address replays an earlier signature by
-		// the current key and adds its own.
+	t.Run("for another address", func(t *testing.T) {
 		f := newFixture(t)
-		require.Equal(t, http.StatusAccepted, f.register(f.request(f.party(), f.subject)))
-		env := f.renewal()
-		f.signRequestAt(env, f.subject, time.Now().Add(-time.Hour), nil)
-		attacker := dsig.NewES256Key()
-		f.signRequest(env, attacker)
-		assert.Equal(t, http.StatusForbidden, f.register(env), "the attacker's key alone is unverified")
-		assert.Equal(t, f.subject.JKT(), f.record().CurrentKey().JKT)
-		require.Len(t, f.record().Lineage, 1)
+		req := goblnet.HeaderOnly(f.party())
+		require.NoError(t, goblnet.Sign(req, f.subject, subAddr, bobAddr))
+		assert.Equal(t, http.StatusUnauthorized, f.post(req))
 	})
-
-	t.Run("a request signed only long ago is rejected", func(t *testing.T) {
+	t.Run("document does not match the digest", func(t *testing.T) {
 		f := newFixture(t)
-		require.Equal(t, http.StatusAccepted, f.register(f.request(f.party(), f.subject)))
-		env := f.renewal()
-		f.signRequestAt(env, f.subject, time.Now().Add(-goblnet.MaxRequestAge-time.Minute), nil)
-		assert.Equal(t, http.StatusUnauthorized, f.register(env))
+		req := f.request(f.party())
+		req.Document = f.envelop(&org.Party{Name: "Mallory"}).Document
+		assert.NotEqual(t, http.StatusAccepted, f.post(req))
 	})
-
-	t.Run("a key change the current key does not name is rejected", func(t *testing.T) {
+	t.Run("subject key unavailable", func(t *testing.T) {
 		f := newFixture(t)
-		require.Equal(t, http.StatusAccepted, f.register(f.request(f.party(), f.subject)))
-		env := f.renewal(f.subject)
-		f.signRequest(env, dsig.NewES256Key())
-		assert.Equal(t, http.StatusUnprocessableEntity, f.register(env))
-		require.Len(t, f.record().Lineage, 1)
+		f.fetcher.errs[subAddr.KeyURL(f.subject.ID())] = goblnet.ErrUnavailable
+		assert.Equal(t, http.StatusServiceUnavailable, f.post(f.request(f.party())))
 	})
-
-	t.Run("a new key alone needs a new verification", func(t *testing.T) {
-		// A lost key, or a new holder of the address: the previous
-		// verification does not carry over.
+	t.Run("unattested", func(t *testing.T) {
 		f := newFixture(t)
-		require.Equal(t, http.StatusAccepted, f.register(f.request(f.party(), f.subject)))
-		first := f.record().VerifiedAt
-
-		newHolder := dsig.NewES256Key()
-		require.Equal(t, http.StatusForbidden, f.register(f.renewal(newHolder)))
-		assert.Equal(t, f.subject.JKT(), f.record().CurrentKey().JKT, "rejected request leaves the lineage")
-
-		env := f.renewal(newHolder)
-		f.counterSignAsVerifier(env, newHolder)
-		require.Equal(t, http.StatusAccepted, f.register(env))
-		rec := f.record()
-		require.Len(t, rec.Lineage, 1)
-		assert.Equal(t, newHolder.JKT(), rec.Lineage[0].JKT)
-		assert.Equal(t, f.verifAddr, rec.Verifier)
-		assert.Equal(t, newHolder.JKT(), f.authority(rec.CountersignedEnvelope).Confirmation.JKT)
-		assert.Equal(t, first, rec.VerifiedAt, "same verifier")
+		env := f.envelop(&org.Party{Name: "Alice"})
+		assert.Equal(t, http.StatusForbidden, f.post(f.request(env)))
+		assert.Zero(t, f.sender.count())
 	})
-
-	t.Run("two keys at a first registration are rejected", func(t *testing.T) {
+	t.Run("attested by an attestor not accepted", func(t *testing.T) {
 		f := newFixture(t)
-		assert.Equal(t, http.StatusUnprocessableEntity, f.register(f.request(f.party(), f.subject, dsig.NewES256Key())))
-		_, err := f.registry.Get(context.Background(), f.subAddr)
-		assert.ErrorIs(t, err, repos.ErrNotFound)
+		other := dsig.NewES256Key()
+		f.publish("other.example", other)
+		env := f.envelop(&org.Party{Name: "Alice"})
+		require.NoError(t, goblnet.Countersign(env, other, "other.example", subAddr))
+		assert.Equal(t, http.StatusForbidden, f.post(f.request(env)))
 	})
-
-	t.Run("a retired key cannot take the address back", func(t *testing.T) {
-		// The original verification still binds the first key, so a
-		// lineage restarted with it would be verified.
+	t.Run("attested for another subject", func(t *testing.T) {
 		f := newFixture(t)
-		require.Equal(t, http.StatusAccepted, f.register(f.request(f.party(), f.subject)))
-		next := dsig.NewES256Key()
-		require.Equal(t, http.StatusAccepted, f.register(f.renewal(f.subject, next)))
-		assert.Equal(t, http.StatusUnprocessableEntity, f.register(f.renewal(f.subject)))
-		assert.Equal(t, next.JKT(), f.record().CurrentKey().JKT)
+		env := f.envelop(&org.Party{Name: "Alice"})
+		require.NoError(t, goblnet.Countersign(env, f.attestor, attAddr, bobAddr))
+		assert.Equal(t, http.StatusForbidden, f.post(f.request(env)))
 	})
-
-	t.Run("two keys at a first registration without a verification are rejected", func(t *testing.T) {
+	t.Run("attestor key unavailable", func(t *testing.T) {
 		f := newFixture(t)
-		env := f.unverified(f.party(), f.subject, dsig.NewES256Key())
-		assert.Equal(t, http.StatusUnprocessableEntity, f.register(env))
+		f.fetcher.errs[attAddr.KeyURL(f.attestor.ID())] = goblnet.ErrUnavailable
+		assert.Equal(t, http.StatusServiceUnavailable, f.post(f.request(f.party())))
 	})
-
-	t.Run("two keys, neither current, are rejected", func(t *testing.T) {
+	t.Run("attestor key has ended", func(t *testing.T) {
 		f := newFixture(t)
-		require.Equal(t, http.StatusAccepted, f.register(f.request(f.party(), f.subject)))
-		assert.Equal(t, http.StatusUnprocessableEntity,
-			f.register(f.renewal(dsig.NewES256Key(), dsig.NewES256Key())))
+		env := f.party()
+		pub := f.attestor.Public()
+		pub.ValidUntil = timestamp(time.Now().Add(-time.Minute))
+		data, _ := json.Marshal(pub)
+		f.fetcher.data[attAddr.KeyURL(f.attestor.ID())] = data
+		assert.Equal(t, http.StatusForbidden, f.post(f.request(env)))
 	})
 }
 
-func TestVerification(t *testing.T) {
-	t.Run("names an accepted verifier binding the subject's key", func(t *testing.T) {
-		f := newFixture(t)
-		env := f.request(f.party(), f.subject)
-		require.Equal(t, http.StatusAccepted, f.register(env))
-		rec := f.record()
-		assert.Equal(t, f.verifAddr, rec.Verifier)
-		assert.NotNil(t, rec.VerifiedAt)
-		assert.Equal(t, f.verifAddr.String(), f.authority(rec.CountersignedEnvelope).Verifier)
-	})
-
-	t.Run("survives renewal of the delivered envelope", func(t *testing.T) {
-		f := newFixture(t)
-		env := f.request(f.party(), f.subject)
-		require.Equal(t, http.StatusAccepted, f.register(env))
-		verifiedAt := f.record().VerifiedAt
-
-		require.Equal(t, http.StatusAccepted, f.register(f.renewal(f.subject)))
-		rec := f.record()
-		assert.Equal(t, f.verifAddr, rec.Verifier)
-		assert.Equal(t, verifiedAt, rec.VerifiedAt, "renewal keeps the verification timestamp")
-		final := rec.CountersignedEnvelope
-		require.Len(t, final.Signatures, 2, "authority + verifier, nothing stale")
-		assert.Equal(t, 1, sigCountBy(final, f.identity.Address()))
-		assert.Equal(t, 1, sigCountBy(final, f.verifAddr))
-	})
-
-	t.Run("rejects a registration without one", func(t *testing.T) {
-		f := newFixture(t)
-		assert.Equal(t, http.StatusForbidden, f.register(f.unverified(f.party(), f.subject)))
-		_, err := f.registry.Get(context.Background(), f.subAddr)
-		assert.ErrorIs(t, err, repos.ErrNotFound)
-	})
-
-	t.Run("an unreachable verifier key is retryable", func(t *testing.T) {
-		f := newFixture(t)
-		f.fetcher.errs[f.verifAddr.KeyURL(f.verifier.ID())] = fmt.Errorf("%w: HTTP 503", goblnet.ErrUnavailable)
-		assert.Equal(t, http.StatusServiceUnavailable, f.register(f.request(f.party(), f.subject)))
-	})
-
-	ignored := map[string]func(f *fixture, env *gobl.Envelope){
-		"for another key": func(f *fixture, env *gobl.Envelope) {
-			f.counterSignAsVerifier(env, dsig.NewES256Key())
-		},
-		"without a cnf": func(f *fixture, env *gobl.Envelope) {
-			f.counterSignAsVerifier(env, nil)
-		},
-		"for another address": func(f *fixture, env *gobl.Envelope) {
-			require.NoError(f.t, env.Sign(f.verifier,
-				head.WithIssuer(f.verifAddr.String()),
-				head.WithAudience("copier.example"),
-				head.WithConfirmation(f.subject.JKT())))
-		},
-		"forged": func(f *fixture, env *gobl.Envelope) {
-			require.NoError(f.t, env.Sign(dsig.NewES256Key(),
-				head.WithIssuer(f.verifAddr.String()),
-				head.WithAudience(f.subAddr.String()),
-				head.WithConfirmation(f.subject.JKT())))
-		},
-	}
-	for name, stamp := range ignored {
-		t.Run("rejects a verification "+name, func(t *testing.T) {
-			f := newFixture(t)
-			env := f.unverified(f.party(), f.subject)
-			stamp(f, env)
-			assert.Equal(t, http.StatusForbidden, f.register(env))
-		})
-	}
-}
-
-func TestInboxChecksTheSendersWho(t *testing.T) {
-	cases := []struct {
-		name   string
-		err    error
-		status int
-	}{
-		{"missing", goblnet.ErrFetchFailed, http.StatusForbidden},
-		{"receive-only", goblnet.ErrNoContent, http.StatusForbidden},
-		{"deferred", goblnet.ErrPending, http.StatusForbidden},
-		{"unavailable", fmt.Errorf("%w: HTTP 503", goblnet.ErrUnavailable), http.StatusServiceUnavailable},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newFixture(t)
-			delete(f.fetcher.data, f.subAddr.WhoURL())
-			f.fetcher.errs[f.subAddr.WhoURL()] = tc.err
-			assert.Equal(t, tc.status, f.register(f.request(f.party(), f.subject)))
-		})
-	}
-}
-
-func TestInboxKeyUnavailable(t *testing.T) {
-	// The sender's key endpoint is unreachable: the authority answers 503
-	// so the sender retries, not a definitive 401.
+func TestWithdrawal(t *testing.T) {
+	ctx := context.Background()
 	f := newFixture(t)
-	env := f.request(f.party(), f.subject)
-	f.fetcher.errs[f.subAddr.KeyURL(f.subject.ID())] = fmt.Errorf("%w: HTTP 503", goblnet.ErrUnavailable)
-	assert.Equal(t, http.StatusServiceUnavailable, f.register(env))
-}
+	env := f.party()
+	env.Head.Meta = cbc.Meta{domain.ListingKey: "public"}
+	require.NoError(t, goblnet.Sign(env, f.subject, subAddr, authAddr))
+	require.Equal(t, http.StatusAccepted, f.post(env))
 
-func TestPartiesLookup(t *testing.T) {
-	f := newFixture(t)
-	party := f.party()
-	party.TaxID = &tax.Identity{Country: "ES", Code: "B98602642"}
-	env := f.request(party, f.subject)
-	require.Equal(t, http.StatusAccepted, f.register(env))
-	_ = f.waitForDeliveries(1)
+	require.NoError(t, f.setup.Registrations().Withdraw(ctx, subAddr.String()))
+	assert.Equal(t, http.StatusForbidden, f.post(f.request(f.party())))
+	resp := f.get("/parties/" + subAddr.String())
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
 
-	t.Run("a private party by UUID gets the minimal record", func(t *testing.T) {
-		got := f.partyRecord("/parties/" + env.Head.UUID.String())
-		assert.Equal(t, f.subAddr, got.Address)
-		assert.Equal(t, f.verifAddr, got.Verifier)
-		assert.False(t, got.Public)
-		require.NotNil(t, got.VerifiedAt)
-		require.NotNil(t, got.RegisteredAt)
-		require.NotNil(t, got.RegisteredUntil)
-		assert.WithinDuration(t, got.RegisteredAt.Add(90*24*time.Hour), *got.RegisteredUntil, time.Second)
-		assert.Empty(t, got.Name)
-		assert.Nil(t, got.TaxID)
-	})
+	require.NoError(t, f.setup.Registrations().Restore(ctx, subAddr.String()))
+	assert.Equal(t, http.StatusAccepted, f.post(f.request(f.party())))
 
-	t.Run("by address", func(t *testing.T) {
-		assert.Equal(t, f.subAddr, f.partyRecord("/parties/"+string(f.subAddr)).Address)
-	})
-
-	t.Run("not found", func(t *testing.T) {
-		resp := f.get("/parties/nobody.example")
-		defer resp.Body.Close() //nolint:errcheck
-		assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-	})
+	// An address may be withdrawn before it ever registers.
+	require.NoError(t, f.setup.Registrations().Withdraw(ctx, bobAddr.String()))
+	assert.ErrorIs(t, f.setup.Registrations().Restore(ctx, "nobody.example"), domain.ErrNotFound)
+	assert.ErrorIs(t, f.setup.Registrations().Withdraw(ctx, "not an address"), domain.ErrValidation)
 }
 
 func TestListing(t *testing.T) {
-	listing := func(env *gobl.Envelope, v string) *gobl.Envelope {
-		env.Head.Meta = cbc.Meta{domain.ListingKey: v}
-		return env
-	}
-
-	t.Run("a public listing adds the name and tax ID", func(t *testing.T) {
-		f := newFixture(t)
-		party := f.party()
-		party.TaxID = &tax.Identity{Country: "ES", Code: "B98602642"}
-		require.Equal(t, http.StatusAccepted, f.register(listing(f.request(party, f.subject), domain.ListingPublic)))
-		assert.True(t, f.record().Public)
-		got := f.partyRecord("/parties/" + string(f.subAddr))
-		assert.True(t, got.Public)
-		assert.Equal(t, "Alice", got.Name)
-		require.NotNil(t, got.TaxID)
-		assert.Equal(t, "B98602642", got.TaxID.Code.String())
-
-		sent := f.waitForDeliveries(1)
-		assert.Empty(t, sent[0].env.Head.Meta, "the listing is not passed on")
-		assert.Empty(t, f.record().CountersignedEnvelope.Head.Meta)
-	})
-
-	t.Run("a renewal without a listing keeps it, and private removes it", func(t *testing.T) {
-		f := newFixture(t)
-		require.Equal(t, http.StatusAccepted, f.register(listing(f.request(f.party(), f.subject), domain.ListingPublic)))
-		require.Equal(t, http.StatusAccepted, f.register(f.renewal(f.subject)))
-		assert.True(t, f.record().Public)
-
-		require.Equal(t, http.StatusAccepted, f.register(listing(f.renewal(f.subject), domain.ListingPrivate)))
-		assert.False(t, f.record().Public)
-		assert.Empty(t, f.partyRecord("/parties/"+string(f.subAddr)).Name)
-	})
-
-	t.Run("keeps other meta", func(t *testing.T) {
-		f := newFixture(t)
-		env := f.request(f.party(), f.subject)
-		env.Head.Meta = cbc.Meta{domain.ListingKey: domain.ListingPublic, "other": "x"}
-		require.Equal(t, http.StatusAccepted, f.register(env))
-		assert.Equal(t, cbc.Meta{"other": "x"}, f.record().CountersignedEnvelope.Head.Meta)
-	})
-
-	t.Run("rejects an unknown listing", func(t *testing.T) {
-		f := newFixture(t)
-		assert.Equal(t, http.StatusUnprocessableEntity, f.register(listing(f.request(f.party(), f.subject), "everyone")))
-	})
-}
-
-func TestKeysEndpoint(t *testing.T) {
 	f := newFixture(t)
-	kid := f.identity.PrivateKey.ID()
-	resp := f.get(goblnet.KeyPath(kid))
-	defer resp.Body.Close() //nolint:errcheck
+	path := "/parties/" + subAddr.String()
+
+	// A subject is not listed until it asks.
+	require.Equal(t, http.StatusAccepted, f.post(f.request(f.party())))
+	assert.Equal(t, http.StatusNotFound, f.get(path).StatusCode)
+
+	// A listing needs the party document.
+	req := f.request(f.party())
+	req.Head.Meta = cbc.Meta{domain.ListingKey: "public"}
+	assert.Equal(t, http.StatusUnprocessableEntity, f.post(req))
+	req = f.request(f.envelop(&note.Message{Content: "Hello"}))
+	req.Document = f.envelop(&note.Message{Content: "Hello"}).Document
+	req.Head.Meta = cbc.Meta{domain.ListingKey: "public"}
+	assert.NotEqual(t, http.StatusAccepted, f.post(req))
+	req = f.request(f.party())
+	req.Head.Meta = cbc.Meta{domain.ListingKey: "maybe"}
+	assert.Equal(t, http.StatusUnprocessableEntity, f.post(req))
+
+	env := f.party()
+	env.Head.Meta = cbc.Meta{domain.ListingKey: "public"}
+	require.NoError(t, goblnet.Sign(env, f.subject, subAddr, authAddr))
+	require.Equal(t, http.StatusAccepted, f.post(env))
+	assert.Empty(t, f.delivered(2).Head.Meta, "the listing request is not returned")
+
+	resp := f.get(path)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	var pk dsig.PublicKey
-	require.NoError(t, json.NewDecoder(resp.Body).Decode(&pk))
-	assert.Equal(t, kid, pk.ID())
+	out := new(models.PartyRecord)
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(out))
+	assert.Equal(t, subAddr, out.Address)
+	assert.Equal(t, attAddr, out.Attestor)
+	assert.Equal(t, "Alice", out.Name)
+	assert.Equal(t, "B98602642", out.TaxID.Code.String())
+
+	// A request that says nothing keeps the listing.
+	require.Equal(t, http.StatusAccepted, f.post(f.request(f.party())))
+	assert.Equal(t, http.StatusOK, f.get(path).StatusCode)
+
+	req = f.request(f.party())
+	req.Head.Meta = cbc.Meta{domain.ListingKey: "private"}
+	require.Equal(t, http.StatusAccepted, f.post(req))
+	assert.Equal(t, http.StatusNotFound, f.get(path).StatusCode)
+
+	assert.Equal(t, http.StatusNotFound, f.get("/parties/not%20an%20address").StatusCode)
 }
 
-func TestKeysEndpoint404(t *testing.T) {
+func TestKeysEndpoints(t *testing.T) {
 	f := newFixture(t)
-	resp := f.get(goblnet.KeyPath("missing-kid"))
-	defer resp.Body.Close() //nolint:errcheck
+	keys, err := f.setup.Keys().Published(context.Background())
+	require.NoError(t, err)
+	require.NotEmpty(t, keys)
+
+	resp := f.do(http.MethodGet, goblnet.KeyPath(keys[0].ID()), nil, "")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	pub := new(dsig.PublicKey)
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(pub))
+	assert.Equal(t, keys[0].ID(), pub.ID())
+	assert.NotNil(t, pub.ValidFrom)
+	assert.NotNil(t, pub.ValidUntil)
+	assert.NotEmpty(t, pub.Timestamp)
+
+	resp = f.do(http.MethodGet, goblnet.KeyPath("unknown"), nil, "")
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
-}
 
-func TestJWKSEndpoint(t *testing.T) {
-	f := newFixture(t)
-	resp := f.get(goblnet.JWKSPath)
-	defer resp.Body.Close() //nolint:errcheck
+	resp = f.do(http.MethodGet, goblnet.JWKSPath, nil, "")
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	var set struct {
-		Keys []json.RawMessage `json:"keys"`
+		Keys []*dsig.PublicKey `json:"keys"`
 	}
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&set))
-	require.Len(t, set.Keys, 1)
+	assert.Len(t, set.Keys, len(keys))
 }
 
-func TestWhoGet(t *testing.T) {
+func TestWho(t *testing.T) {
 	f := newFixture(t)
 	resp := f.get(goblnet.WhoPath)
-	defer resp.Body.Close() //nolint:errcheck
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, "private, max-age=300", resp.Header.Get("Cache-Control"), "authorized response must not land in shared caches")
-	assert.Equal(t, "Authorization", resp.Header.Get("Vary"))
-
-	var got gobl.Envelope
-	require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
-	assert.Equal(t, f.identity.Address().URI(), got.Head.From)
-	assert.Equal(t, f.subAddr.URI(), got.Head.To, "addressed to the requester")
-	require.Len(t, got.Signatures, 1)
-	p, err := head.SignedPayload(got.Signatures[0])
-	require.NoError(t, err)
-	assert.Equal(t, f.identity.Address().String(), p.Iss)
-	assert.Equal(t, f.subAddr.String(), p.Aud, "signed for the requester")
+	assert.Equal(t, "private, max-age=300", resp.Header.Get("Cache-Control"))
+	env := new(gobl.Envelope)
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(env))
+	require.NoError(t, f.client.VerifyDelivery(context.Background(), env, subAddr))
+	party, ok := env.Extract().(*org.Party)
+	require.True(t, ok)
+	assert.Equal(t, "Authority", party.Name)
 }
 
 func TestRequestAuth(t *testing.T) {
 	f := newFixture(t)
+	resp := f.do(http.MethodGet, goblnet.WhoPath, nil, "")
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 
-	t.Run("who without a token is rejected", func(t *testing.T) {
-		resp := f.do(http.MethodGet, goblnet.WhoPath, nil, "")
-		defer resp.Body.Close() //nolint:errcheck
-		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-	})
+	resp = f.do(http.MethodGet, goblnet.WhoPath, nil, "Bearer nonsense")
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 
-	t.Run("non-bearer scheme is rejected", func(t *testing.T) {
-		resp := f.do(http.MethodGet, goblnet.WhoPath, nil, "Basic dXNlcjpwdw==")
-		defer resp.Body.Close() //nolint:errcheck
-		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-	})
+	token, err := goblnet.NewToken(f.subject, subAddr, bobAddr)
+	require.NoError(t, err)
+	resp = f.do(http.MethodGet, goblnet.WhoPath, nil, "Bearer "+token)
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 
-	t.Run("token bound to another audience is rejected", func(t *testing.T) {
-		token, err := goblnet.NewToken(f.subject, f.subAddr, "other.example", 0)
-		require.NoError(t, err)
-		resp := f.do(http.MethodGet, goblnet.WhoPath, nil, "Bearer "+token)
-		defer resp.Body.Close() //nolint:errcheck
-		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-	})
-
-	t.Run("token from an unresolvable issuer is rejected", func(t *testing.T) {
-		token, err := goblnet.NewToken(dsig.NewES256Key(), "unknown.example", f.identity.Address(), 0)
-		require.NoError(t, err)
-		resp := f.do(http.MethodGet, goblnet.WhoPath, nil, "Bearer "+token)
-		defer resp.Body.Close() //nolint:errcheck
-		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
-	})
-
-	t.Run("token issuer key unavailable", func(t *testing.T) {
-		f := newFixture(t)
-		f.fetcher.errs[f.subAddr.KeyURL(f.subject.ID())] = fmt.Errorf("%w: HTTP 503", goblnet.ErrUnavailable)
-		resp := f.get(goblnet.WhoPath)
-		defer resp.Body.Close() //nolint:errcheck
-		assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
-	})
-
-	t.Run("keys and parties stay open", func(t *testing.T) {
-		resp := f.do(http.MethodGet, goblnet.KeyPath(f.identity.PrivateKey.ID()), nil, "")
-		defer resp.Body.Close() //nolint:errcheck
-		assert.Equal(t, http.StatusOK, resp.StatusCode)
-	})
+	auth := f.bearer()
+	f.fetcher.errs[subAddr.KeyURL(f.subject.ID())] = goblnet.ErrUnavailable
+	resp = f.do(http.MethodGet, goblnet.WhoPath, nil, auth)
+	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 }
 
-func TestHealth(t *testing.T) {
+func TestHealthAndReadiness(t *testing.T) {
 	f := newFixture(t)
-	resp := f.get("/healthz")
-	defer resp.Body.Close() //nolint:errcheck
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, http.StatusOK, f.do(http.MethodGet, "/healthz", nil, "").StatusCode)
+	assert.Equal(t, http.StatusOK, f.do(http.MethodGet, "/readyz", nil, "").StatusCode)
+
+	// A service whose first key is not valid yet is not ready, and
+	// answers 503 where it would have to sign.
+	keys := domain.NewKeys(repos.NewMemoryKeys(), stamper{}, discardLogger())
+	setup := domain.New(domain.Deps{
+		Identity:      &models.Identity{Domain: authAddr, Party: &org.Party{Name: "Authority"}},
+		Keys:          keys,
+		Registrations: f.registry,
+		Client:        f.client,
+		Sender:        f.sender,
+		Attestors:     []goblnet.Address{attAddr},
+		Logger:        discardLogger(),
+	})
+	f.mux = web.NewMux(setup, discardLogger())
+	assert.Equal(t, http.StatusServiceUnavailable, f.do(http.MethodGet, "/readyz", nil, "").StatusCode)
+	assert.Equal(t, http.StatusServiceUnavailable, f.get(goblnet.WhoPath).StatusCode)
+	assert.Equal(t, http.StatusServiceUnavailable, f.post(f.request(f.party())))
 }
 
-// linkCount counts the authority discovery links on an envelope.
-func linkCount(env *gobl.Envelope) int {
-	n := 0
-	for _, l := range env.Head.Links {
-		if l != nil && l.Category == head.LinkCategoryKeyVerification && l.Key == "lookup" {
-			n++
-		}
-	}
-	return n
-}
-
-// sigCountBy counts signatures by issuer address.
-func sigCountBy(env *gobl.Envelope, addr goblnet.Address) int {
-	n := 0
-	for _, sig := range env.Signatures {
-		if p, err := head.SignedPayload(sig); err == nil {
-			if iss, ierr := goblnet.ParseAddress(p.Iss); ierr == nil && iss == addr {
-				n++
-			}
-		}
-	}
-	return n
+func timestamp(t time.Time) *cal.Timestamp {
+	ts := cal.TimestampOf(t)
+	return &ts
 }

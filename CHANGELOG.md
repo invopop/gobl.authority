@@ -2,18 +2,30 @@
 
 ## [Unreleased]
 
+### Added
+
+- The service makes its own signing keys (GOBL Net §4.1): each is valid for 24 hours, time-stamped by the RFC 3161 service at `TIMESTAMP_URL` / `--timestamp-url` and published in CouchDB before its `valid_from`, and replaced an hour before it ends. Private keys are held in memory only. Every instance signs with its own key and serves the public keys of all.
+- `GET /readyz` answers `200` once a signing key is valid, and `503` until then.
+- The authority countersigns any envelope a registered subject delivers, as a record of its signing time (GOBL Net §7.3).
+- `gobl.authority withdraw <address>` makes the authority answer `403` to an address, and `gobl.authority restore <address>` reverses it.
+
 ### Changed
 
 - The service is renamed from `gobl.lookup` to `gobl.authority`: the module is `github.com/invopop/gobl.authority`, the binary and image are `gobl.authority`, the default identity directory is `~/.config/gobl.authority/<domain>`, and the default database is `gobl-authority`.
-- `PUBLIC_BASE_URL` / `--public-base-url` is renamed to `LOOKUP_BASE_URL` / `--lookup-base-url`: the base URL of the `/parties/<uuid>` discovery links, which may be a different host from the authority's address.
-- Registrations follow the latest GOBL Net spec. A request is an ordinary delivery from the subject to the authority, confirmed by its signature for the authority, and needs no request token; the subject is its `from` address. The authority drops the request signature, countersigns with a `cnf` claim binding the subject's key, and addresses the envelope back to the subject.
-- The authority keeps each address's key lineage (`Registration.Lineage`). A request signed with the current key, naming a new key with `cnf`, and with that new key rolls over to the new key; one signed only with an unknown key starts a new lineage, and needs a verification for that key. Rollovers need no new verification, a first registration takes one key, a key bound before cannot become current again, alone or in a key change, and a new holder of an address cannot inherit its verification.
-- The authority registers only verified parties: a registration needs a countersignature from an accepted verifier binding, with `cnf`, a key in the subject's lineage, and is rejected with `403` without one (`503` when the verifier's key cannot be fetched). The `verify` command is removed; a subject registers again instead.
-- Verifiers are no longer accepted delivering to the authority on a subject's behalf; the subject registers again with the verified envelope. The renewal rule based on an unchanged digest is replaced by the lineage check.
-- `GET /parties/<key>` returns a public record instead of the countersigned envelope: the party's address, verifier, verification and registration dates, plus its name and tax ID when listed. A registration request lists the party with header meta `lookup-listing: public` and unlists it with `private`; without the key the choice is kept, and new registrations start private. The key is removed before countersigning.
+- Registration follows the latest GOBL Net spec (§7.1). A request is an ordinary delivery from the subject to the authority, with or without its document, and needs no request token. The authority needs an attestation of the subject by an accepted attestor, less than a year old, on the envelope or kept from an earlier request, and answers `403` without one (`503` when the attestor's key cannot be fetched). It delivers the header back with its countersignature, which has the subject as `sub`, the attestor as `att`, and no audience or expiry, and a signature confirming the delivery.
+- `VERIFIERS` / `--verifiers` is renamed to `ATTESTORS` / `--attestors`.
+- For each address the authority stores the attestor, the attestation's signing time, any withdrawal, and the name and tax ID of a listed party. Envelopes and delivery status are no longer stored.
+- `GET /parties/<address>` serves a record only for a subject that asked to be listed, with header meta `lookup-listing: public` on a request that includes its party document: its address, attestor, attestation time, name and tax ID. `private` removes it, and a request without the key keeps the choice.
+- The identity directory holds only `party.json`. `private.jwk` and `keys/` are no longer read, and `init` no longer writes them.
+- `GET /.well-known/jwks.json` lists the published keys whose period has not ended.
 - `GET /.well-known/gobl/who` answers with the authority's party envelope addressed and signed for the requester, with `Vary: Authorization`.
-- Only signatures made within the last 5 minutes count towards a registration request, so an earlier request cannot be replayed (`401` when none is fresh).
-- Deliveries to subjects carry no request token, follow no redirects, refuse every address that is not globally reachable, and give each resolved address but the last 2 seconds before trying the next, matching `gobl/net`.
+- A delivery to a subject that fails for a temporary reason is tried three times, and follows the limits of `gobl/net`: no request token, no redirects, and no address that is not globally reachable.
+
+### Removed
+
+- `GET /parties/<uuid>`, the discovery link added to countersigned envelopes, and `LOOKUP_BASE_URL` / `--lookup-base-url` (previously `PUBLIC_BASE_URL`).
+- The `verify` command.
+- The check that a subject serves its own `GET /who` before it registers.
 
 ## [v0.4.0] - 2026-07-30
 
