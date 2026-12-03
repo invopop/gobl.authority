@@ -126,102 +126,61 @@ rotate keys at renewal.
 
 ## How verification works
 
-> **Status: partial.** The registry side is implemented: the
-> accepted-verifier list (`--verifiers` / `VERIFIERS`), and the
-> check for a provider countersignature on every registration. The web flow, email OTP,
-> and verifier session hand-off are not yet implemented — see the
-> gap list at the end of this section.
-
 Verification comes before registration. It adds a countersignature
-from a KYC/KYB provider ("verifier", e.g. `didit.gobl.org`) to the
-party envelope, and the authority's countersignature then carries the
-`verifier` claim that points at it. The registry orchestrates; the verifier performs and charges
-for the actual checks; the protocol carries the results as plain
-inbox deliveries.
+from a KYC/KYB provider ("verifier": any provider operating its own
+GOBL Net address, e.g. `verify.example.com`) to the party envelope,
+and the authority's countersignature then carries the `verifier`
+claim that points at it. The party drives the flow, the verifier
+performs and charges for the checks, and the authority names the
+result. Every hop is a plain GOBL Net inbox delivery, and the
+authority takes no part until the last step.
 
-1. **Start.** A representative of the party opens
-   `https://authority.gobl.org/verify/<address>`. The address MUST
-   serve its party envelope at `GET /who`, as registration requires
-   anyway, and its party MUST publish at least one email address — the flow has no other way to reach a
-   human connected to the party.
-2. **Email OTP.** The authority sends a one-time code to an email chosen
-   from the party's published `emails`. This does not verify the
-   *business* — that is the verifier's job — it gates the flow:
-   only someone with access to the party's own published mailbox
-   can start (and pay for) verification, so third parties cannot
-   spend a subject's verification budget or spam providers on its
-   behalf. Domain control was already proven at registration by
-   the signed envelope. OTP attempts are rate-limited per address.
-3. **Choose a verifier.** The user picks from the registry's
-   configured trusted-verifier list (the same list the registry is
-   willing to name in `verifier` claims). Each entry shows the
-   provider's published verification policy — which checks are
-   performed, price, and countersignature lifetime — so the trust
-   a receiver will later infer from the verifier's name is
-   inspectable up front.
-4. **Session hand-off.** The authority fetches the party envelope from the
-   address's `GET /who` and POSTs it to the verifier's session API in
-   the background. Sending that envelope pins the verification to
-   an exact `uuid` + `dig`: the verifier MUST countersign those
-   bytes, so the checks and the eventual signature cannot drift
-   apart. The verifier answers with an
-   opaque, single-use session URL (or an error if it cannot serve
-   the party's jurisdiction); the authority redirects the user's browser
-   to it. Session URLs are unguessable on purpose —
-   `/verify/<address>` alone would let anyone walk into a session
-   holding another party's data.
-5. **The verifier's process.** On the verifier's own pages (e.g.
-   `https://didit.gobl.org/...`), the user provides the company
-   representative's personal contact details and payment. Payment
-   is deliberately part of the KYC surface — cardholder data is
-   itself a fraud signal — and keeps verification revenue entirely
-   on the verifier's side: the registry stays free. From here the
-   provider runs its usual process (document checks, liveness,
-   registry/UBO lookups, AML screening).
-6. **Countersign and return.** As part of its checks the verifier
-   has the subject deliver the envelope from its address, which
-   proves control of the address and names the subject's key. On
-   success the verifier countersigns the envelope from step 4
-   (`iss=<verifier>`, `aud=<subject>`, `cnf` naming that key, `exp`
-   a year or more — spec §7.1) and delivers it to the **subject's**
-   inbox, `from` the verifier `to` the subject. Verifiers never
-   deliver to the authority: GOBL Net has no forwarding. Failed or
-   abandoned sessions simply never produce a countersignature;
-   sessions expire after a few days.
-7. **Register with the verification.** The subject registers with
-   the envelope it received. The authority finds the valid
-   countersignature from a verifier on its trusted list, checks its
-   `cnf` names a key in the subject's lineage, and countersigns
-   with `verifier=<that address>`. The stored record holds
-   `verifier` + `verified_at`.
-8. **Deliver and publish.** The countersigned envelope (verifier
-   countersignature and authority countersignature naming the
-   verifier) is delivered to the subject's inbox, which publishes
-   it at its `/who`; only then do receivers see the verified
-   status.
+1. **Send to a verifier.** The party envelops its `org.Party` and
+   delivers it from its address to its chosen verifier's inbox,
+   signed for the verifier. The delivery proves control of the
+   address, names the party's key, and pins the verification to an
+   exact `uuid` + `dig`, so the checks and the eventual signature
+   cannot drift apart.
+2. **Email initiation.** The verifier contacts the party through an
+   address published in the party's own `emails`. Only someone
+   reachable at the party's published mailbox can proceed, so third
+   parties cannot run a verification in a subject's name.
+3. **Checks.** The representative completes the verifier's usual
+   process on the verifier's own pages: contact details, payment,
+   document, registry and UBO checks, AML screening. Payment stays
+   with the verifier; the authority is free.
+4. **Countersign and return.** On success the verifier countersigns
+   the envelope (`iss=<verifier>`, `aud=<subject>`, `cnf` naming the
+   party's key, `exp` a year or more, spec §7.1) and delivers it to
+   the **party's** inbox. Verifiers never deliver to the authority:
+   GOBL Net has no forwarding. A failed or abandoned process never
+   produces a countersignature.
+5. **Register.** The party registers with the envelope it received
+   ([How registration works](#how-registration-works)). The
+   authority finds the valid countersignature from a verifier on
+   its accepted list (`--verifiers` / `VERIFIERS`), checks its `cnf`
+   names a key in the party's lineage, and countersigns with
+   `verifier=<that address>`. The stored record holds `verifier` and
+   `verified_at`.
+6. **Publish.** The authority delivers the envelope to the party's
+   inbox, and the party publishes it at its `/who`. It carries two
+   countersignatures with independent lifetimes: the authority's,
+   renewed on the 90-day registration cycle, and the verifier's.
+   Only once published do receivers see the verified status.
 
-Renewals need the subject to present the verifier's
-countersignature, binding a key in the lineage; changed party data,
-or a lineage restarted by a lost key, needs a new verification
-before the party can renew.
+Renewals need the party to present the verifier's countersignature,
+binding a key in the lineage. Changed party data, or a lineage
+restarted by a lost key, needs a new verification before the party
+can renew.
 
-**Implementation gaps** (in rough order):
-
-- Policy/pricing metadata for the accepted-verifier list (the
-  addresses themselves are configured via `--verifiers` /
-  `VERIFIERS`, and step 7 is implemented, with the crypto checked
-  against the provider's published key).
-- The `/verify/<address>` web flow: OTP issue/check, verifier
-  picker, redirect, and a status page for pending sessions.
-- The verifier session API contract (step 4): create-session
-  request/response shape shared with bridge implementations like
-  `didit.gobl.org`, including session expiry and failure
-  callbacks.
+The accepted verifiers are server configuration, so parties learn
+their addresses out of band. Publishing the list, with each
+verifier's policy, pricing and countersignature lifetime, is not yet
+implemented.
 
 ## Architecture
 
-The code follows the standard Invopop layered layout (cf. `silo`,
-`access`):
+The code follows a conventional layered layout:
 
 ```
 internal/
@@ -334,8 +293,9 @@ JSON on stderr.
 ## Configuration
 
 `serve` reads its configuration from the environment
-(the mechanism the cluster uses to inject config and secrets); the
-equivalent flags override the environment for local use.
+(the mechanism container platforms use to inject config and
+secrets); the equivalent flags override the environment for local
+use.
 
 | Env var             | Flag                 | Default       | Purpose                                                             |
 |---------------------|----------------------|---------------|--------------------------------------------------------------------|
@@ -349,13 +309,38 @@ equivalent flags override the environment for local use.
 | `COUCHDB_DATABASE`  | `--couchdb-database` | `gobl-authority` | Database name.                                                      |
 | `HTTP_PORT`/`PORT`  | `--http-port`        | `8080`        | HTTP listen port (`HTTP_PORT` wins over `PORT`).                    |
 | `LOOKUP_BASE_URL`   | `--lookup-base-url`  | `https://<domain>` | Base URL for `/parties/<uuid>` discovery links.               |
-| `VERIFIERS`         | `--verifiers`        | —             | Comma-separated addresses of accepted verification providers (e.g. `didit.gobl.org`). |
+| `VERIFIERS`         | `--verifiers`        | —             | Comma-separated addresses of accepted verification providers (e.g. `verify.example.com`). |
 | `LOG_JSON`          | `--json`             | `false`       | Emit structured JSON logs on stderr.                               |
 
 Supply the CouchDB connection either as a single `COUCHDB_URL`
 (handy for local dev, e.g. `http://admin:pass@localhost:5984`) or via
-the split `COUCHDB_*` parts (the cluster convention, so the password
-arrives from a secret independently of the host).
+the split `COUCHDB_*` parts (convenient under Kubernetes-style
+deployments, so the password arrives from a secret independently of
+the host).
+
+## Live and sandbox deployments
+
+The authority runs as two independent instances of this same
+service:
+
+| Instance | Address | Party records | Purpose |
+|----------|---------|---------------|---------|
+| Live     | `authority.gobl.org`         | `lookup.gobl.org`         | The network's default registration authority (`net.Authorities`). |
+| Sandbox  | `authority.sandbox.gobl.org` | `lookup.sandbox.gobl.org` | Registration authority for the sandbox environment (`net.SandboxAuthorities`). |
+
+There is no sandbox mode in the code: each instance is a deployment
+with its own identity (`CONFIG_DIR`), its own CouchDB database
+(`COUCHDB_DATABASE`), and its own accepted verifiers (`VERIFIERS`),
+which is where they actually differ. The sandbox accepts relaxed
+verifiers, such as one that only confirms control of the party's
+published email address, so sandbox registrations follow exactly the
+live code path. GOBL Net clients keep the environments apart: the
+live and sandbox trust lists are disjoint, and sandbox clients opt
+in with `net.WithSandbox()`, so a live receiver never accepts a
+sandbox registration.
+
+The party record hostnames route only `/parties/` to the service
+([Listing](#listing)).
 
 ## Operations
 
@@ -397,7 +382,7 @@ docker run --rm -p 8080:8080 \
 
 The server listens on `8080` by default (no `HTTP_PORT` needed).
 
-In a cluster, mount the identity (`private.jwk` + `party.json` +
+In a container deployment, mount the identity (`private.jwk` + `party.json` +
 `keys/`) into `CONFIG_DIR` and inject the `COUCHDB_*` values (password
 from a secret) as environment variables — see [Configuration](#configuration).
 
