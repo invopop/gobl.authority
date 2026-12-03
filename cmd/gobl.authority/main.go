@@ -1,4 +1,4 @@
-// gobl.lookup is the GOBL Net Authority registry service. It
+// gobl.authority is the GOBL Net Authority registry service. It
 // accepts party registrations on the standard `/inbox` endpoint,
 // countersigns the envelope as a registration Authority, and
 // posts the result back to the sender's own `/inbox`. The
@@ -20,7 +20,7 @@ import (
 
 	"github.com/invopop/gobl"
 
-	"github.com/invopop/gobl.lookup/internal/config"
+	"github.com/invopop/gobl.authority/internal/config"
 )
 
 var (
@@ -45,7 +45,7 @@ func run() error {
 func rootCmd() *cobra.Command {
 	opts := &rootOpts{}
 	cmd := &cobra.Command{
-		Use:   "gobl.lookup",
+		Use:   "gobl.authority",
 		Short: "GOBL Net Authority registry service",
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
 			slog.SetDefault(newLogger(opts.jsonLogs))

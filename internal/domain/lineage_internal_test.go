@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/invopop/gobl.lookup/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/models"
 )
 
 func TestNextLineage(t *testing.T) {

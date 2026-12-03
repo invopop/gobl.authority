@@ -7,7 +7,7 @@ import (
 	"github.com/invopop/gobl/dsig"
 	goblnet "github.com/invopop/gobl/net"
 
-	"github.com/invopop/gobl.lookup/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/models"
 )
 
 // errLineage is returned when a registration request's keys cannot

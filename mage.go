@@ -1,6 +1,6 @@
 //go:build mage
 
-// Mage targets for gobl.lookup. Run via `mage <target>`.
+// Mage targets for gobl.authority. Run via `mage <target>`.
 package main
 
 import (
@@ -30,7 +30,7 @@ func Check() error {
 	return TestRace()
 }
 
-// Build compiles the gobl.lookup binary into ./bin.
+// Build compiles the gobl.authority binary into ./bin.
 func Build() error {
-	return sh.RunV("go", "build", "-o", "./bin/gobl.lookup", "./cmd/gobl.lookup")
+	return sh.RunV("go", "build", "-o", "./bin/gobl.authority", "./cmd/gobl.authority")
 }

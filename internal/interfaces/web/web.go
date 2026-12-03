@@ -1,4 +1,4 @@
-// Package web is the HTTP transport adapter for the lookup service.
+// Package web is the HTTP transport adapter for the authority service.
 // It exposes the standard GOBL Net well-known endpoints (inbox / who
 // / keys / jwks) plus the public /parties registry record. The who
 // endpoint requires a bearer request token (spec §6); inbox
@@ -15,13 +15,13 @@ import (
 
 	goblnet "github.com/invopop/gobl/net"
 
-	"github.com/invopop/gobl.lookup/internal/domain"
+	"github.com/invopop/gobl.authority/internal/domain"
 )
 
 // inboxMaxBody caps the request body read by the inbox / who handlers.
 const inboxMaxBody = 1 << 20 // 1 MiB
 
-// NewMux constructs the HTTP request multiplexer for the lookup
+// NewMux constructs the HTTP request multiplexer for the authority
 // service. The returned handler is wrapped in the structured
 // access-log middleware.
 func NewMux(setup *domain.Setup, log *slog.Logger) http.Handler {

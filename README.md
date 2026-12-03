@@ -1,48 +1,49 @@
-# gobl.lookup
+# gobl.authority
 
 A reference [GOBL Net](https://github.com/invopop/gobl/blob/net/net/README.md)
-**Authority** registry service: a public index of verified GOBL Net
-parties. Accepts registrations from GOBL Net nodes whose party
+registration **Authority**: it decides which parties may send on the
+network. It accepts registrations from GOBL Net nodes whose party
 envelope carries a countersignature from an accepted KYC/KYB
-verifier, countersigns each as the network's default registration
-Authority with a `verifier` claim naming it, and posts the
-countersigned envelope back to the sender's own inbox.
+verifier, countersigns each as the Authority with a `verifier` claim
+naming it, and posts the countersigned envelope back to the sender's
+own inbox. Parties that opt in are also listed for public
+[lookup](#listing).
 
 > ⚠️ **EXPERIMENTAL** — GOBL Net is under active development. The
 > wire protocol may change without notice.
 
 Released under the Apache 2.0
-[LICENSE](https://github.com/invopop/gobl.lookup/blob/main/LICENSE),
+[LICENSE](https://github.com/invopop/gobl.authority/blob/main/LICENSE),
 Copyright 2026 [Invopop S.L.](https://invopop.com).
 
 ## How registration works
 
-The lookup only accepts verified participants: a party gets its
+The authority only accepts verified participants: a party gets its
 envelope countersigned by a verifier first ([How verification
 works](#how-verification-works)), and then registers it.
 
 1. A GOBL Net node (e.g. a `gobl.dev` operator at `alice.example`)
-   sends its party envelope to lookup's `/.well-known/gobl/inbox`
+   sends its party envelope to the authority's `/.well-known/gobl/inbox`
    as an ordinary delivery: `from` is `gobl:alice.example`, `to` is
-   `gobl:lookup.gobl.org`, and Alice signs it with `iss=alice.example`
-   and `aud=lookup.gobl.org`. No request token is needed; the
+   `gobl:authority.gobl.org`, and Alice signs it with `iss=alice.example`
+   and `aud=authority.gobl.org`. No request token is needed; the
    signature is the authentication.
-2. Lookup verifies the delivery (`net.Client.DeliveryKeys`), then
+2. The authority verifies the delivery (`net.Client.DeliveryKeys`), then
    confirms the sender is a *sending* participant: it performs
    `GET /who` on `alice.example` and requires a verified party. A
    `204 No Content` marks a receive-only account and rejects the
    registration with `403 Forbidden`.
-3. Lookup updates Alice's [key lineage](#key-lineage) from the keys
+3. The authority updates Alice's [key lineage](#key-lineage) from the keys
    that signed the request, and requires a valid countersignature
    for `alice.example` from an accepted verifier whose `cnf` names a
    key in the lineage; without one it rejects the registration with
    `403 Forbidden`. It drops Alice's request signature,
-   countersigns as the Authority (`iss=lookup.gobl.org`,
+   countersigns as the Authority (`iss=authority.gobl.org`,
    `aud=alice.example`, `cnf` naming Alice's current key, `exp` = 90
    days out, `verifier` naming the verifier), and addresses the envelope back (`from`
-   `gobl:lookup.gobl.org`, `to` `gobl:alice.example`). It persists
+   `gobl:authority.gobl.org`, `to` `gobl:alice.example`). It persists
    the record and acknowledges the POST with `202 Accepted`.
-4. Lookup delivers the countersigned envelope to
+4. The authority delivers the countersigned envelope to
    `https://alice.example/.well-known/gobl/inbox`.
 5. Alice publishes the envelope at her `/who`, signing each response
    for its requester with the key the countersignature binds. Any
@@ -64,10 +65,15 @@ by setting a key in its registration request's header `meta`:
 ```
 
 `private` removes them again. A request without the key keeps the
-current choice, and a new registration starts private. The lookup
+current choice, and a new registration starts private. The authority
 removes the key before countersigning, so it never appears in the
 envelope the party publishes. Contacts and other party details are
 never listed: they stay behind the party's own `/who`.
+
+Records can be served from a second hostname that routes only
+`/parties/` to the service, such as `lookup.gobl.org` next to
+`authority.gobl.org`. Set `LOOKUP_BASE_URL` to it and the discovery
+link on each countersigned envelope points there.
 
 ```json
 {
@@ -91,7 +97,7 @@ from the party's `/who` (spec §7.2).
 Every countersignature carries a 90-day `exp` claim, which receivers
 reject after it passes, so parties renew by registering again before
 then, Let's Encrypt style: submitting the envelope they hold,
-countersignatures and all, signed for the lookup. The lookup
+countersignatures and all, signed for the authority. The authority
 supersedes its own earlier countersignature. Changing the party
 document changes its digest, so a verifier's countersignature on the
 old document no longer applies and the party needs a new
@@ -99,7 +105,7 @@ verification before it can renew.
 
 ### Key lineage
 
-The lookup keeps each address's key lineage (spec §7.3): the keys it
+The authority keeps each address's key lineage (spec §7.3): the keys it
 has bound in turn, by RFC 7638 thumbprint and kid. The keys that
 sign a registration request decide what happens. Only signatures made
 within the last 5 minutes count, so an earlier request cannot be
@@ -112,7 +118,7 @@ replayed:
 | one key not in the lineage | first registration, lost key or new holder: a new lineage starts, if a verification binds that key |
 | anything else, including two keys at a first registration or an earlier key | rejected with `422` |
 
-The lookup registers a party only when a verifier's countersignature
+The authority registers a party only when a verifier's countersignature
 binds, with `cnf`, a key in the current lineage. A rollover therefore
 needs no work from the verifier, while a lost key, or a new holder of
 a lapsed domain, needs a new verification for its key. Parties should
@@ -120,102 +126,61 @@ rotate keys at renewal.
 
 ## How verification works
 
-> **Status: partial.** The registry side is implemented: the
-> accepted-verifier list (`--verifiers` / `VERIFIERS`), and the
-> check for a provider countersignature on every registration. The web flow, email OTP,
-> and verifier session hand-off are not yet implemented — see the
-> gap list at the end of this section.
-
 Verification comes before registration. It adds a countersignature
-from a KYC/KYB provider ("verifier", e.g. `didit.gobl.org`) to the
-party envelope, and the lookup's countersignature then carries the
-`verifier` claim that points at it. The registry orchestrates; the verifier performs and charges
-for the actual checks; the protocol carries the results as plain
-inbox deliveries.
+from a KYC/KYB provider ("verifier": any provider operating its own
+GOBL Net address, e.g. `verify.example.com`) to the party envelope,
+and the authority's countersignature then carries the `verifier`
+claim that points at it. The party drives the flow, the verifier
+performs and charges for the checks, and the authority names the
+result. Every hop is a plain GOBL Net inbox delivery, and the
+authority takes no part until the last step.
 
-1. **Start.** A representative of the party opens
-   `https://lookup.gobl.org/verify/<address>`. The address MUST
-   serve its party envelope at `GET /who`, as registration requires
-   anyway, and its party MUST publish at least one email address — the flow has no other way to reach a
-   human connected to the party.
-2. **Email OTP.** Lookup sends a one-time code to an email chosen
-   from the party's published `emails`. This does not verify the
-   *business* — that is the verifier's job — it gates the flow:
-   only someone with access to the party's own published mailbox
-   can start (and pay for) verification, so third parties cannot
-   spend a subject's verification budget or spam providers on its
-   behalf. Domain control was already proven at registration by
-   the signed envelope. OTP attempts are rate-limited per address.
-3. **Choose a verifier.** The user picks from the registry's
-   configured trusted-verifier list (the same list the registry is
-   willing to name in `verifier` claims). Each entry shows the
-   provider's published verification policy — which checks are
-   performed, price, and countersignature lifetime — so the trust
-   a receiver will later infer from the verifier's name is
-   inspectable up front.
-4. **Session hand-off.** Lookup fetches the party envelope from the
-   address's `GET /who` and POSTs it to the verifier's session API in
-   the background. Sending that envelope pins the verification to
-   an exact `uuid` + `dig`: the verifier MUST countersign those
-   bytes, so the checks and the eventual signature cannot drift
-   apart. The verifier answers with an
-   opaque, single-use session URL (or an error if it cannot serve
-   the party's jurisdiction); lookup redirects the user's browser
-   to it. Session URLs are unguessable on purpose —
-   `/verify/<address>` alone would let anyone walk into a session
-   holding another party's data.
-5. **The verifier's process.** On the verifier's own pages (e.g.
-   `https://didit.gobl.org/...`), the user provides the company
-   representative's personal contact details and payment. Payment
-   is deliberately part of the KYC surface — cardholder data is
-   itself a fraud signal — and keeps verification revenue entirely
-   on the verifier's side: the registry stays free. From here the
-   provider runs its usual process (document checks, liveness,
-   registry/UBO lookups, AML screening).
-6. **Countersign and return.** As part of its checks the verifier
-   has the subject deliver the envelope from its address, which
-   proves control of the address and names the subject's key. On
-   success the verifier countersigns the envelope from step 4
-   (`iss=<verifier>`, `aud=<subject>`, `cnf` naming that key, `exp`
-   a year or more — spec §7.1) and delivers it to the **subject's**
-   inbox, `from` the verifier `to` the subject. Verifiers never
-   deliver to the lookup: GOBL Net has no forwarding. Failed or
-   abandoned sessions simply never produce a countersignature;
-   sessions expire after a few days.
-7. **Register with the verification.** The subject registers with
-   the envelope it received. Lookup finds the valid
-   countersignature from a verifier on its trusted list, checks its
-   `cnf` names a key in the subject's lineage, and countersigns
-   with `verifier=<that address>`. The stored record holds
-   `verifier` + `verified_at`.
-8. **Deliver and publish.** The countersigned envelope (verifier
-   countersignature and lookup countersignature naming the
-   verifier) is delivered to the subject's inbox, which publishes
-   it at its `/who`; only then do receivers see the verified
-   status.
+1. **Send to a verifier.** The party envelops its `org.Party` and
+   delivers it from its address to its chosen verifier's inbox,
+   signed for the verifier. The delivery proves control of the
+   address, names the party's key, and pins the verification to an
+   exact `uuid` + `dig`, so the checks and the eventual signature
+   cannot drift apart.
+2. **Email initiation.** The verifier contacts the party through an
+   address published in the party's own `emails`. Only someone
+   reachable at the party's published mailbox can proceed, so third
+   parties cannot run a verification in a subject's name.
+3. **Checks.** The representative completes the verifier's usual
+   process on the verifier's own pages: contact details, payment,
+   document, registry and UBO checks, AML screening. Payment stays
+   with the verifier; the authority is free.
+4. **Countersign and return.** On success the verifier countersigns
+   the envelope (`iss=<verifier>`, `aud=<subject>`, `cnf` naming the
+   party's key, `exp` a year or more, spec §7.1) and delivers it to
+   the **party's** inbox. Verifiers never deliver to the authority:
+   GOBL Net has no forwarding. A failed or abandoned process never
+   produces a countersignature.
+5. **Register.** The party registers with the envelope it received
+   ([How registration works](#how-registration-works)). The
+   authority finds the valid countersignature from a verifier on
+   its accepted list (`--verifiers` / `VERIFIERS`), checks its `cnf`
+   names a key in the party's lineage, and countersigns with
+   `verifier=<that address>`. The stored record holds `verifier` and
+   `verified_at`.
+6. **Publish.** The authority delivers the envelope to the party's
+   inbox, and the party publishes it at its `/who`. It carries two
+   countersignatures with independent lifetimes: the authority's,
+   renewed on the 90-day registration cycle, and the verifier's.
+   Only once published do receivers see the verified status.
 
-Renewals need the subject to present the verifier's
-countersignature, binding a key in the lineage; changed party data,
-or a lineage restarted by a lost key, needs a new verification
-before the party can renew.
+Renewals need the party to present the verifier's countersignature,
+binding a key in the lineage. Changed party data, or a lineage
+restarted by a lost key, needs a new verification before the party
+can renew.
 
-**Implementation gaps** (in rough order):
-
-- Policy/pricing metadata for the accepted-verifier list (the
-  addresses themselves are configured via `--verifiers` /
-  `VERIFIERS`, and step 7 is implemented, with the crypto checked
-  against the provider's published key).
-- The `/verify/<address>` web flow: OTP issue/check, verifier
-  picker, redirect, and a status page for pending sessions.
-- The verifier session API contract (step 4): create-session
-  request/response shape shared with bridge implementations like
-  `didit.gobl.org`, including session expiry and failure
-  callbacks.
+The accepted verifiers are server configuration, so parties learn
+their addresses out of band. Publishing the list, with each
+verifier's policy, pricing and countersignature lifetime, is not yet
+implemented.
 
 ## Architecture
 
-The code follows the standard Invopop layered layout (cf. `silo`,
-`access`):
+The code follows a conventional layered layout:
 
 ```
 internal/
@@ -230,7 +195,7 @@ internal/
     delivery/          outbound Sender (HTTP POST to a subject's inbox)
   interfaces/
     web/             HTTP transport: thin handlers over domain.Setup
-cmd/gobl.lookup/     CLI (init / serve / version)
+cmd/gobl.authority/     CLI (init / serve / version)
 ```
 
 Handlers in `interfaces/web` parse the request, delegate to a domain
@@ -242,7 +207,7 @@ The domain never imports the transport layer.
 | Method | Path                                | Auth  | Purpose                                                  |
 |--------|-------------------------------------|-------|----------------------------------------------------------|
 | POST   | `/.well-known/gobl/inbox`           | signature | Registration entry — must carry an `org.Party` document. |
-| GET    | `/.well-known/gobl/who`             | token | Lookup's identity, signed for the requester.             |
+| GET    | `/.well-known/gobl/who`             | token | The authority's identity, signed for the requester.    |
 | GET    | `/.well-known/gobl/keys/<kid>`      | open  | Single published key.                                    |
 | GET    | `/.well-known/jwks.json`            | open  | Bulk JWK Set (for jwt.io-style tooling).                 |
 | GET    | `/parties/<address>`                | open  | Public registration record by address ([Listing](#listing)). |
@@ -255,10 +220,10 @@ get `401`, and `503` when the token cannot be checked because the
 issuer's key endpoint is unreachable (retry). The response is
 addressed and signed for the token's issuer. Inbox deliveries carry
 no token: the registration subject is the envelope's `from`,
-confirmed by its signature for the lookup. Key discovery stays open,
+confirmed by its signature for the authority. Key discovery stays open,
 and `/parties` remains an open directory of registrations, listing
-party details only where the party chose to ([Listing](#listing)). The lookup's own sender `GET /who`
-eligibility check authenticates as `lookup.gobl.org`; its deliveries
+party details only where the party chose to ([Listing](#listing)). The authority's own sender `GET /who`
+eligibility check authenticates as `authority.gobl.org`; its deliveries
 carry no token. Authenticated requests are logged with the
 requester address, forming the request audit log.
 
@@ -268,20 +233,20 @@ requester address, forming the request audit log.
 # 1. CouchDB
 docker compose up -d couchdb
 
-# 2. Scaffold the lookup identity
-go run ./cmd/gobl.lookup init --config-dir ./dev/lookup.local lookup.local
+# 2. Scaffold the authority identity
+go run ./cmd/gobl.authority init --config-dir ./dev/authority.local authority.local
 
 # 3. Serve
-go run ./cmd/gobl.lookup serve \
-    --config-dir ./dev/lookup.local \
+go run ./cmd/gobl.authority serve \
+    --config-dir ./dev/authority.local \
     --couchdb http://admin:pass@localhost:5984 \
     --http-port 8081 \
-    --public-base-url http://localhost:8081
+    --lookup-base-url http://localhost:8081
 ```
 
 GOBL Net clients always dial `https://<address>`, so to register
-from a `gobl.dev` node against a local lookup you need a
-domain-shaped hostname (e.g. `lookup.local` via `/etc/hosts`) and a
+from a `gobl.dev` node against a local authority you need a
+domain-shaped hostname (e.g. `authority.local` via `/etc/hosts`) and a
 TLS-terminating proxy in front of the HTTP port with a locally
 trusted certificate (e.g. Caddy or mkcert + nginx). The
 countersigned envelope lands in your node's `inbox/` directory.
@@ -290,7 +255,7 @@ suites, which inject fetchers instead of dialing.
 
 ## CouchDB schema
 
-One database (`gobl-lookup` by default). One document per
+One database (`gobl-authority` by default). One document per
 registered address with id `registration:<address>`:
 
 ```json
@@ -318,9 +283,9 @@ preserve the audit trail across re-registrations.
 
 | Command                        | Purpose                                                                                 |
 |--------------------------------|-----------------------------------------------------------------------------------------|
-| `gobl.lookup init <domain>`    | Scaffold keypair + `party.json` + `keys/<kid>.json`.                                    |
-| `gobl.lookup serve`            | Run the HTTP server (terminates HTTP only; deploy behind a TLS proxy).                   |
-| `gobl.lookup version`          | Print service + core gobl versions.                                                     |
+| `gobl.authority init <domain>`    | Scaffold keypair + `party.json` + `keys/<kid>.json`.                                    |
+| `gobl.authority serve`            | Run the HTTP server (terminates HTTP only; deploy behind a TLS proxy).                   |
+| `gobl.authority version`          | Print service + core gobl versions.                                                     |
 
 The top-level `--json` flag switches operator logs from text to
 JSON on stderr.
@@ -328,8 +293,9 @@ JSON on stderr.
 ## Configuration
 
 `serve` reads its configuration from the environment
-(the mechanism the cluster uses to inject config and secrets); the
-equivalent flags override the environment for local use.
+(the mechanism container platforms use to inject config and
+secrets); the equivalent flags override the environment for local
+use.
 
 | Env var             | Flag                 | Default       | Purpose                                                             |
 |---------------------|----------------------|---------------|--------------------------------------------------------------------|
@@ -340,16 +306,41 @@ equivalent flags override the environment for local use.
 | `COUCHDB_PORT`      | —                    | `5984`        | CouchDB port.                                                       |
 | `COUCHDB_USERNAME`  | —                    | `admin`       | CouchDB user.                                                       |
 | `COUCHDB_PASSWORD`  | —                    | —             | CouchDB password (inject from a secret).                           |
-| `COUCHDB_DATABASE`  | `--couchdb-database` | `gobl-lookup` | Database name.                                                      |
+| `COUCHDB_DATABASE`  | `--couchdb-database` | `gobl-authority` | Database name.                                                      |
 | `HTTP_PORT`/`PORT`  | `--http-port`        | `8080`        | HTTP listen port (`HTTP_PORT` wins over `PORT`).                    |
-| `PUBLIC_BASE_URL`   | `--public-base-url`  | `https://<domain>` | Canonical URL for `/parties/<uuid>` discovery links.          |
-| `VERIFIERS`         | `--verifiers`        | —             | Comma-separated addresses of accepted verification providers (e.g. `didit.gobl.org`). |
+| `LOOKUP_BASE_URL`   | `--lookup-base-url`  | `https://<domain>` | Base URL for `/parties/<uuid>` discovery links.               |
+| `VERIFIERS`         | `--verifiers`        | —             | Comma-separated addresses of accepted verification providers (e.g. `verify.example.com`). |
 | `LOG_JSON`          | `--json`             | `false`       | Emit structured JSON logs on stderr.                               |
 
 Supply the CouchDB connection either as a single `COUCHDB_URL`
 (handy for local dev, e.g. `http://admin:pass@localhost:5984`) or via
-the split `COUCHDB_*` parts (the cluster convention, so the password
-arrives from a secret independently of the host).
+the split `COUCHDB_*` parts (convenient under Kubernetes-style
+deployments, so the password arrives from a secret independently of
+the host).
+
+## Live and sandbox deployments
+
+The authority runs as two independent instances of this same
+service:
+
+| Instance | Address | Party records | Purpose |
+|----------|---------|---------------|---------|
+| Live     | `authority.gobl.org`         | `lookup.gobl.org`         | The network's default registration authority (`net.Authorities`). |
+| Sandbox  | `authority.sandbox.gobl.org` | `lookup.sandbox.gobl.org` | Registration authority for the sandbox environment (`net.SandboxAuthorities`). |
+
+There is no sandbox mode in the code: each instance is a deployment
+with its own identity (`CONFIG_DIR`), its own CouchDB database
+(`COUCHDB_DATABASE`), and its own accepted verifiers (`VERIFIERS`),
+which is where they actually differ. The sandbox accepts relaxed
+verifiers, such as one that only confirms control of the party's
+published email address, so sandbox registrations follow exactly the
+live code path. GOBL Net clients keep the environments apart: the
+live and sandbox trust lists are disjoint, and sandbox clients opt
+in with `net.WithSandbox()`, so a live receiver never accepts a
+sandbox registration.
+
+The party record hostnames route only `/parties/` to the service
+([Listing](#listing)).
 
 ## Operations
 
@@ -380,18 +371,18 @@ non-root image suitable for running on Kubernetes. Build and run it
 directly:
 
 ```bash
-docker build -t gobl.lookup .
+docker build -t gobl.authority .
 docker run --rm -p 8080:8080 \
-    -v "$PWD/dev/lookup.local:/config:ro" \
+    -v "$PWD/dev/authority.local:/config:ro" \
     -e CONFIG_DIR=/config \
     -e COUCHDB_HOST=couchdb -e COUCHDB_USERNAME=admin -e COUCHDB_PASSWORD=pass \
-    -e PUBLIC_BASE_URL=https://lookup.example \
-    gobl.lookup serve
+    -e LOOKUP_BASE_URL=https://authority.example \
+    gobl.authority serve
 ```
 
 The server listens on `8080` by default (no `HTTP_PORT` needed).
 
-In a cluster, mount the identity (`private.jwk` + `party.json` +
+In a container deployment, mount the identity (`private.jwk` + `party.json` +
 `keys/`) into `CONFIG_DIR` and inject the `COUCHDB_*` values (password
 from a secret) as environment variables — see [Configuration](#configuration).
 

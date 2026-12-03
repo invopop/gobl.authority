@@ -4,7 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/invopop/gobl.lookup/internal/domain"
+	"github.com/invopop/gobl.authority/internal/domain"
 )
 
 // whoCacheControl allows the authenticated caller to cache its party
@@ -13,8 +13,8 @@ import (
 // party changes are observed by verifiers.
 const whoCacheControl = "private, max-age=300"
 
-// handleWho serves the lookup's identity to an authenticated
-// requester: the party envelope from the lookup to the requester,
+// handleWho serves the authority's identity to an authenticated
+// requester: the party envelope from the authority to the requester,
 // signed for it.
 func handleWho(s *domain.Setup, log *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

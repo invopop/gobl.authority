@@ -11,7 +11,7 @@ import (
 	"github.com/invopop/gobl"
 	"github.com/invopop/gobl/net"
 
-	"github.com/invopop/gobl.lookup/internal/domain/repos"
+	"github.com/invopop/gobl.authority/internal/domain/repos"
 )
 
 type initOpts struct {
@@ -24,9 +24,9 @@ func initCmd() *cobra.Command {
 	opts := &initOpts{}
 	cmd := &cobra.Command{
 		Use:   "init <domain>",
-		Short: "Scaffold a new lookup identity (keypair + party.json)",
+		Short: "Scaffold a new authority identity (keypair + party.json)",
 		Long: `Generate an ES256 keypair and a party.json template for a new
-lookup deployment.  The on-disk layout matches gobl.dev's node
+authority deployment.  The on-disk layout matches gobl.dev's node
 convention:
 
   <config-dir>/
@@ -34,7 +34,7 @@ convention:
     party.json
     keys/<kid>.json
 
-After init, run "gobl.lookup serve" pointing at the same
+After init, run "gobl.authority serve" pointing at the same
 --config-dir to start the registry.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -55,29 +55,29 @@ After init, run "gobl.lookup serve" pointing at the same
 			if err != nil {
 				return gobl.ErrInternal.WithCause(err)
 			}
-			slog.Info("initialised lookup identity",
+			slog.Info("initialised authority identity",
 				"domain", string(domain),
 				"config_dir", dir,
 				"kid", id.PrivateKey.ID(),
 			)
-			_, _ = fmt.Fprintf(stdOut(cmd), "lookup identity created at %s\n", dir)
+			_, _ = fmt.Fprintf(stdOut(cmd), "authority identity created at %s\n", dir)
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&opts.configDir, "config-dir", "", "base directory for the lookup identity (default ~/.config/gobl.lookup/<domain>)")
+	cmd.Flags().StringVar(&opts.configDir, "config-dir", "", "base directory for the authority identity (default ~/.config/gobl.authority/<domain>)")
 	cmd.Flags().StringVar(&opts.name, "name", "", "party name to seed into party.json")
 	cmd.Flags().BoolVarP(&opts.force, "force", "f", false, "overwrite an existing non-empty directory")
 	return cmd
 }
 
 // defaultConfigDir resolves the standard XDG-style config path for
-// the lookup binary. If $HOME is unavailable (e.g. some
+// the authority binary. If $HOME is unavailable (e.g. some
 // containers), falls back to a relative path under the cwd so the
 // command never panics.
 func defaultConfigDir(domain string) string {
 	home, err := os.UserConfigDir()
 	if err != nil || home == "" {
-		return filepath.Join(".config", "gobl.lookup", domain)
+		return filepath.Join(".config", "gobl.authority", domain)
 	}
-	return filepath.Join(home, "gobl.lookup", domain)
+	return filepath.Join(home, "gobl.authority", domain)
 }

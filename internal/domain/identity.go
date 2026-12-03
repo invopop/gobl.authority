@@ -15,10 +15,10 @@ import (
 	"github.com/invopop/gobl/head"
 	goblnet "github.com/invopop/gobl/net"
 
-	"github.com/invopop/gobl.lookup/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/models"
 )
 
-// Identity is the domain service wrapping the lookup's loaded
+// Identity is the domain service wrapping the authority's loaded
 // identity. It owns the signing behaviour (countersigning subject
 // envelopes, signing the service's own party), backs the open GET
 // /who lookup, and exposes the identity's published-key data to the
@@ -41,10 +41,10 @@ func newIdentity(m *models.Identity, client *goblnet.Client, log *slog.Logger) *
 // Model returns the underlying identity data.
 func (d *Identity) Model() *models.Identity { return d.model }
 
-// Address returns the lookup's GOBL Net address.
+// Address returns the authority's GOBL Net address.
 func (d *Identity) Address() goblnet.Address { return d.model.Address() }
 
-// URI returns the gobl: URI form of the lookup's address.
+// URI returns the gobl: URI form of the authority's address.
 func (d *Identity) URI() cbc.URI { return d.model.URI() }
 
 // FindKey returns the published key with the given kid, or nil.
@@ -53,19 +53,19 @@ func (d *Identity) FindKey(kid string) *dsig.PublicKey { return d.model.FindKey(
 // JWKS returns the published keys as an RFC 7517 JWK Set.
 func (d *Identity) JWKS() ([]byte, error) { return d.model.JWKS() }
 
-// PublicKeys returns every key the lookup has published.
+// PublicKeys returns every key the authority has published.
 func (d *Identity) PublicKeys() []*dsig.PublicKey { return d.model.PublicKeys }
 
 // VerifyRequest verifies the Authorization header of an inbound who
 // request (a bearer request token, spec §5.5) and returns
 // the verified requester address. The token's audience must be this
-// lookup and its freshness window must include the current time.
+// authority and its freshness window must include the current time.
 func (d *Identity) VerifyRequest(ctx context.Context, header string) (goblnet.Address, error) {
 	return d.client.VerifyAuthorization(ctx, header, d.Address())
 }
 
-// PartyEnvelope returns the JSON of the lookup's party envelope for
-// requester, served at GET /.well-known/gobl/who: from the lookup to
+// PartyEnvelope returns the JSON of the authority's party envelope for
+// requester, served at GET /.well-known/gobl/who: from the authority to
 // the requester, signed for it (spec §5.1). The unsigned envelope is
 // built once per process; each response gets its own signature.
 func (d *Identity) PartyEnvelope(requester goblnet.Address) ([]byte, error) {
@@ -107,14 +107,14 @@ type CounterSignOptions struct {
 
 // CounterSign adds a fresh Authority countersignature to env, valid
 // for endorsementTTL (carried as the signed `exp` claim), and addresses
-// env from this lookup to the subject, which the countersignature
+// env from this authority to the subject, which the countersignature
 // confirms. The envelope's UUID and Digest are unchanged.
 func (d *Identity) CounterSign(env *gobl.Envelope, opts CounterSignOptions) error {
 	if env == nil || env.Head == nil {
 		return errors.New("identity: cannot countersign a nil envelope")
 	}
 	// Supersede earlier rounds: the fresh countersignature replaces
-	// any of this lookup's own (spec §5.3) — a lingering older one
+	// any of this authority's own (spec §5.3) — a lingering older one
 	// could assert a verifier that has since been revoked. Other
 	// parties' signatures are never touched.
 	sigs := make([]*dsig.Signature, 0, len(env.Signatures)+1)

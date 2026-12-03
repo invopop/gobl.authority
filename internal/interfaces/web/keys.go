@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/invopop/gobl.lookup/internal/domain"
+	"github.com/invopop/gobl.authority/internal/domain"
 )
 
 // handleKey serves a single published key by kid.

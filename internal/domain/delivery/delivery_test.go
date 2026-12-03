@@ -28,7 +28,7 @@ func buildEnvelope(t *testing.T) *gobl.Envelope {
 	key := dsig.NewES256Key()
 	require.NoError(t, env.Sign(key,
 		head.WithIssuer("alice.example"),
-		head.WithAudience("lookup.example")))
+		head.WithAudience("authority.example")))
 	return env
 }
 

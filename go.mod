@@ -1,4 +1,4 @@
-module github.com/invopop/gobl.lookup
+module github.com/invopop/gobl.authority
 
 go 1.25.0
 

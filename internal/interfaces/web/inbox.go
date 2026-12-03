@@ -9,11 +9,11 @@ import (
 
 	"github.com/invopop/gobl"
 
-	"github.com/invopop/gobl.lookup/internal/domain"
+	"github.com/invopop/gobl.authority/internal/domain"
 )
 
 // handleInbox processes a registration request: a signed envelope
-// containing the sender's org.Party POSTed to lookup's inbox. The
+// containing the sender's org.Party POSTed to the authority's inbox. The
 // handler parses the envelope and delegates to the domain, which
 // verifies, countersigns, persists, and queues asynchronous delivery
 // back to the sender's /inbox — so the handler can return 202 as soon

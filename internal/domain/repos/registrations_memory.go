@@ -9,7 +9,7 @@ import (
 	"github.com/invopop/gobl/net"
 	"github.com/invopop/gobl/uuid"
 
-	"github.com/invopop/gobl.lookup/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/models"
 )
 
 // MemoryRegistrations is a thread-safe in-process registration store

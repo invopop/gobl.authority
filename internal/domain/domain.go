@@ -1,4 +1,4 @@
-// Package domain handles all the business logic for the lookup
+// Package domain handles all the business logic for the authority
 // service: verifying and countersigning party registrations,
 // persisting them, and delivering the Authority's countersignature
 // back to each subject. Setup wires the repositories and domain
@@ -13,8 +13,8 @@ import (
 	goblnet "github.com/invopop/gobl/net"
 	"github.com/invopop/gobl/uuid"
 
-	"github.com/invopop/gobl.lookup/internal/domain/delivery"
-	"github.com/invopop/gobl.lookup/internal/domain/models"
+	"github.com/invopop/gobl.authority/internal/domain/delivery"
+	"github.com/invopop/gobl.authority/internal/domain/models"
 )
 
 // RegistrationStore is the persistence contract the registrations
@@ -34,7 +34,7 @@ type RegistrationStore interface {
 // adapters never see these directly — they talk to the domain
 // services exposed by Setup.
 type Deps struct {
-	// Identity is the lookup's loaded GOBL Net identity.
+	// Identity is the authority's loaded GOBL Net identity.
 	Identity *models.Identity
 	// Registrations persists registration records.
 	Registrations RegistrationStore
@@ -46,11 +46,11 @@ type Deps struct {
 	// countersignatures the registry accepts and names in `verifier`
 	// claims.
 	Verifiers []goblnet.Address
-	// PublicBaseURL is the canonical https URL clients use to fetch
-	// this lookup (e.g. "https://lookup.gobl.org"); used to build the
-	// head.Link to the public registration record. When empty, New
-	// defaults it to https://<domain>.
-	PublicBaseURL string
+	// LookupBaseURL is the https URL public registration records are
+	// served from (e.g. "https://lookup.gobl.org"); used to build the
+	// head.Link to each record. When empty, New defaults it to
+	// https://<domain>.
+	LookupBaseURL string
 	// Logger receives domain event logs. Defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -59,7 +59,7 @@ type Deps struct {
 type Setup struct {
 	identity      *Identity
 	registrations *Registrations
-	publicBaseURL string
+	lookupBaseURL string
 }
 
 // New prepares the domain setup from its constructed dependencies.
@@ -72,11 +72,11 @@ func New(d Deps) *Setup {
 	// Resolve the effective public base URL here (defaulting to
 	// https://<domain>) so both the domain and callers observe the same
 	// value — the empty case is not visible downstream.
-	s.publicBaseURL = d.PublicBaseURL
-	if s.publicBaseURL == "" {
-		s.publicBaseURL = "https://" + string(s.identity.Address())
+	s.lookupBaseURL = d.LookupBaseURL
+	if s.lookupBaseURL == "" {
+		s.lookupBaseURL = "https://" + string(s.identity.Address())
 	}
-	s.registrations = newRegistrations(d.Registrations, s.identity, d.Client, d.Sender, d.Verifiers, s.publicBaseURL, d.Logger)
+	s.registrations = newRegistrations(d.Registrations, s.identity, d.Client, d.Sender, d.Verifiers, s.lookupBaseURL, d.Logger)
 	return s
 }
 
@@ -86,6 +86,6 @@ func (s *Setup) Identity() *Identity { return s.identity }
 // Registrations returns the registrations domain service.
 func (s *Setup) Registrations() *Registrations { return s.registrations }
 
-// PublicBaseURL returns the effective canonical URL used for discovery
+// LookupBaseURL returns the effective base URL used for discovery
 // links — the configured value, or https://<domain> when unset.
-func (s *Setup) PublicBaseURL() string { return s.publicBaseURL }
+func (s *Setup) LookupBaseURL() string { return s.lookupBaseURL }

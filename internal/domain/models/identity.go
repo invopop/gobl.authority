@@ -11,30 +11,30 @@ import (
 	"github.com/invopop/gobl/org"
 )
 
-// Identity holds the lookup service's signing identity, its
+// Identity holds the authority service's signing identity, its
 // advertised party, and every public key it has ever published
 // (active + retired). It is loaded from disk by repos.Identity and
 // wrapped by the domain.Identity service, which adds the signing
 // behaviour (countersigning, party envelopes).
 type Identity struct {
-	// Domain is the lookup's GOBL Net address (e.g. "lookup.gobl.org").
+	// Domain is the authority's GOBL Net address (e.g. "authority.gobl.org").
 	Domain net.Address
 	// PrivateKey is the active signing key. Its kid MUST appear in
 	// PublicKeys.
 	PrivateKey *dsig.PrivateKey
-	// PublicKeys are every key the lookup has published, served at
+	// PublicKeys are every key the authority has published, served at
 	// /.well-known/gobl/keys/<kid> and aggregated at /.well-known/jwks.json.
 	PublicKeys []*dsig.PublicKey
-	// Party is the lookup's own org.Party served at /.well-known/gobl/who.
+	// Party is the authority's own org.Party served at /.well-known/gobl/who.
 	// Stored unsigned on disk; signed once at first serve.
 	Party *org.Party
 }
 
-// Address returns the lookup's address.
+// Address returns the authority's address.
 func (i *Identity) Address() net.Address { return i.Domain }
 
-// URI returns the gobl: URI form of the lookup's address.
-// URI returns the gobl: scheme form of the lookup's address, for
+// URI returns the gobl: URI form of the authority's address.
+// URI returns the gobl: scheme form of the authority's address, for
 // multi-scheme contexts such as org.Endpoint lists. Signed claims
 // carry the bare address instead.
 func (i *Identity) URI() cbc.URI { return i.Domain.URI() }
