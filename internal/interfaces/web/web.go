@@ -1,6 +1,6 @@
 // Package web is the HTTP transport adapter for the authority service.
 // It exposes the standard GOBL Net well-known endpoints (inbox / who
-// / keys / jwks) plus the public /parties registry record. The who
+// / keys / jwks) plus the public /parties records. The who
 // endpoint requires a bearer request token (spec §6); inbox
 // deliveries are authenticated by their own signatures, and key
 // discovery and the /parties directory stay open. Handlers are
@@ -34,8 +34,9 @@ func NewMux(setup *domain.Setup, log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET "+goblnet.WhoPath, requireAuth(setup, log, handleWho(setup, log)))
 	mux.HandleFunc("GET "+goblnet.KeysPath+"/{kid}", handleKey(setup, log))
 	mux.HandleFunc("GET "+goblnet.JWKSPath, handleJWKS(setup, log))
-	mux.HandleFunc("GET /parties/{key}", handleParty(setup, log))
+	mux.HandleFunc("GET /parties/{address}", handleParty(setup, log))
 	mux.HandleFunc("GET /healthz", handleHealth())
+	mux.HandleFunc("GET /readyz", handleReady(setup))
 
 	return withAccessLog(log, mux)
 }
@@ -85,6 +86,18 @@ func statusForError(err error) int {
 
 func handleHealth() http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, []byte(`{"status":"ok"}`))
+	}
+}
+
+// handleReady answers 200 once the service has a signing key that is
+// valid, and 503 until then.
+func handleReady(s *domain.Setup) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if !s.Keys().Ready() {
+			http.Error(w, "no signing key is valid yet", http.StatusServiceUnavailable)
+			return
+		}
 		writeJSON(w, http.StatusOK, []byte(`{"status":"ok"}`))
 	}
 }

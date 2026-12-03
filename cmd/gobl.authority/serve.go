@@ -22,11 +22,14 @@ func serveCmd() *cobra.Command {
 		Short: "Start the authority HTTP server",
 		Long: `Run the GOBL Net Authority server.  Loads the identity from
 --config-dir, connects to CouchDB, and serves the standard
-well-known endpoints plus /parties/<key> for public record
-lookups.
+well-known endpoints plus /parties/<address> for public records.
+
+The server makes its own signing keys: each is valid for a day,
+time-stamped by --timestamp-url and published in CouchDB before it is
+used, and its private part is held in memory only.
 
 Configuration is read from the environment (CONFIG_DIR, COUCHDB_*,
-LOOKUP_BASE_URL, HTTP_PORT/PORT); the flags below override it.
+ATTESTORS, TIMESTAMP_URL, HTTP_PORT/PORT); the flags below override it.
 
 NOTE: This v1 binary terminates HTTP only (no built-in TLS).
 Deploy behind a reverse proxy that handles TLS termination.`,
@@ -37,6 +40,9 @@ Deploy behind a reverse proxy that handles TLS termination.`,
 			if cfg.CouchDBURL() == "" {
 				return gobl.ErrInput.WithReason("CouchDB connection required: set --couchdb / COUCHDB_URL, or COUCHDB_HOST (+ COUCHDB_USERNAME / COUCHDB_PASSWORD)")
 			}
+			if cfg.TimestampURL == "" {
+				return gobl.ErrInput.WithReason("time-stamping service required: set --timestamp-url or TIMESTAMP_URL")
+			}
 			ctx := cmd.Context()
 
 			setup, cleanup, err := buildDomain(ctx, cfg)
@@ -44,6 +50,12 @@ Deploy behind a reverse proxy that handles TLS termination.`,
 				return err
 			}
 			defer cleanup()
+
+			// Fail now if a key cannot be made, then keep one available.
+			if err := setup.Keys().Issue(ctx); err != nil {
+				return gobl.ErrInternal.WithCause(err)
+			}
+			go setup.Keys().Run(ctx)
 
 			mux := web.NewMux(setup, slog.Default())
 
@@ -59,7 +71,6 @@ Deploy behind a reverse proxy that handles TLS termination.`,
 				slog.Info("GOBL Authority listening",
 					"addr", addr,
 					"domain", string(setup.Identity().Address()),
-					"lookup_base_url", setup.LookupBaseURL(),
 					"couchdb", cfg.CouchDBRedacted(),
 				)
 				errCh <- srv.ListenAndServe()
@@ -86,7 +97,7 @@ Deploy behind a reverse proxy that handles TLS termination.`,
 	cmd.Flags().StringVar(&cfg.CouchURL, "couchdb", cfg.CouchURL, "full CouchDB URL, e.g. http://admin:pass@localhost:5984 (env COUCHDB_URL; overrides the COUCHDB_* parts)")
 	cmd.Flags().StringVar(&cfg.CouchDatabase, "couchdb-database", cfg.CouchDatabase, "CouchDB database name (env COUCHDB_DATABASE)")
 	cmd.Flags().IntVar(&cfg.HTTPPort, "http-port", cfg.HTTPPort, "HTTP listen port (env HTTP_PORT or PORT)")
-	cmd.Flags().StringVar(&cfg.LookupBaseURL, "lookup-base-url", cfg.LookupBaseURL, "canonical https URL used to build /parties/<uuid> links, defaults to https://<domain> (env LOOKUP_BASE_URL)")
-	cmd.Flags().StringSliceVar(&cfg.Verifiers, "verifiers", cfg.Verifiers, "accepted verification-provider addresses (env VERIFIERS, comma-separated)")
+	cmd.Flags().StringSliceVar(&cfg.Attestors, "attestors", cfg.Attestors, "addresses of the attestors accepted (env ATTESTORS, comma-separated)")
+	cmd.Flags().StringVar(&cfg.TimestampURL, "timestamp-url", cfg.TimestampURL, "RFC 3161 time-stamping service for signing keys (env TIMESTAMP_URL)")
 	return cmd
 }

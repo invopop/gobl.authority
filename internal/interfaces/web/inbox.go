@@ -12,12 +12,11 @@ import (
 	"github.com/invopop/gobl.authority/internal/domain"
 )
 
-// handleInbox processes a registration request: a signed envelope
-// containing the sender's org.Party POSTed to the authority's inbox. The
-// handler parses the envelope and delegates to the domain, which
-// verifies, countersigns, persists, and queues asynchronous delivery
-// back to the sender's /inbox — so the handler can return 202 as soon
-// as the record is persisted.
+// handleInbox processes an envelope delivered to the authority's
+// inbox, with or without its document. The domain verifies the
+// delivery and the subject's attestation, and delivers its
+// countersignature back to the subject's inbox in the background: 202
+// means the subject is registered.
 func handleInbox(s *domain.Setup, log *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, inboxMaxBody)
@@ -39,9 +38,7 @@ func handleInbox(s *domain.Setup, log *slog.Logger) http.HandlerFunc {
 			http.Error(w, "invalid envelope JSON", http.StatusBadRequest)
 			return
 		}
-		// The domain resolves the subject from the envelope's from
-		// address and the signature confirming it.
-		if _, err := s.Registrations().Register(r.Context(), env); err != nil {
+		if err := s.Registrations().Countersign(r.Context(), env); err != nil {
 			writeError(w, err)
 			return
 		}

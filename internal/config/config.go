@@ -25,7 +25,7 @@ import (
 // injected from a secret separately). CouchURL, when set, wins.
 type Config struct {
 	// ConfigDir is the directory holding the authority identity
-	// (private.jwk + party.json + keys/).
+	// (party.json).
 	ConfigDir string
 
 	// CouchURL is an explicit full CouchDB connection URL. When set it
@@ -42,14 +42,14 @@ type Config struct {
 
 	// HTTPPort is the port the serve command listens on.
 	HTTPPort int
-	// LookupBaseURL is the canonical https URL used to build
-	// /parties/<uuid> discovery links. Empty defaults to
-	// https://<domain>.
-	LookupBaseURL string
-	// Verifiers lists the GOBL Net addresses of the verification
-	// providers this registry accepts: a registration needs a
-	// countersignature from one, which is named in its `verifier` claim.
-	Verifiers []string
+	// Attestors lists the GOBL Net addresses of the attestors this
+	// authority accepts, and names in its countersignatures.
+	Attestors []string
+
+	// TimestampURL is the RFC 3161 time-stamping service that stamps
+	// each signing key before it is published.
+	TimestampURL string
+
 	// ShutdownTimeout bounds graceful shutdown of the HTTP server.
 	ShutdownTimeout time.Duration
 	// JSONLogs switches operator logs from text to JSON.
@@ -72,8 +72,8 @@ func FromEnv() Config {
 		CouchDatabase: Env("COUCHDB_DATABASE", "gobl-authority"),
 
 		HTTPPort:        httpPortFromEnv(),
-		LookupBaseURL:   Env("LOOKUP_BASE_URL", ""),
-		Verifiers:       EnvList("VERIFIERS"),
+		Attestors:       EnvList("ATTESTORS"),
+		TimestampURL:    Env("TIMESTAMP_URL", ""),
 		ShutdownTimeout: 10 * time.Second,
 		JSONLogs:        EnvBool("LOG_JSON", false),
 	}

@@ -3,365 +3,229 @@ package domain
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"time"
 
 	"github.com/invopop/gobl"
 	"github.com/invopop/gobl/head"
 	goblnet "github.com/invopop/gobl/net"
-	"github.com/invopop/gobl/org"
-	"github.com/invopop/gobl/uuid"
 
-	"github.com/invopop/gobl.authority/internal/domain/delivery"
 	"github.com/invopop/gobl.authority/internal/domain/models"
 	"github.com/invopop/gobl.authority/internal/domain/repos"
 )
 
-// deliveryTimeout bounds a single outbound POST to a subject's inbox.
-const deliveryTimeout = 30 * time.Second
+const (
+	// attestationAge is how long an attestation counts (spec §7).
+	attestationAge = 366 * 24 * time.Hour
+	// deliveryTimeout bounds one delivery to a subject's inbox.
+	deliveryTimeout = 30 * time.Second
+)
 
-// endorsementTTL is the lifetime of every Authority countersignature
-// this authority issues, carried as the signed `exp` claim. Subjects
-// renew by re-registering before it passes; an unchanged party
-// renews with its current verifier.
-const endorsementTTL = 90 * 24 * time.Hour
+// deliveryBackoff holds the waits between attempts to deliver a
+// countersignature: one attempt more than its length is made.
+var deliveryBackoff = []time.Duration{2 * time.Second, 10 * time.Second}
 
-// Registrations manages the business logic for party registrations:
-// verifying an incoming envelope, countersigning it as the
-// Authority, persisting the record, and delivering the result
-// back to the subject's own inbox.
+// Registrations countersigns the envelopes subjects deliver to the
+// authority (spec §7.1, §7.3), and keeps, for each address, the
+// attestation that lets it.
 type Registrations struct {
-	store         RegistrationStore
-	identity      *Identity
-	client        *goblnet.Client
-	sender        delivery.Sender
-	verifiers     map[goblnet.Address]bool
-	lookupBaseURL string
-	log           *slog.Logger
+	store     RegistrationStore
+	identity  *Identity
+	keys      *Keys
+	client    *goblnet.Client
+	sender    Sender
+	attestors map[goblnet.Address]bool
+	log       *slog.Logger
 }
 
-// newRegistrations instantiates the registrations domain service. The
-// verifiers list is canonicalized into the set of provider addresses
-// whose countersignatures the registry accepts.
-func newRegistrations(store RegistrationStore, identity *Identity, client *goblnet.Client, sender delivery.Sender, verifiers []goblnet.Address, lookupBaseURL string, log *slog.Logger) *Registrations {
-	accepted := make(map[goblnet.Address]bool, len(verifiers))
-	for _, v := range verifiers {
-		if canon, err := goblnet.ParseAddress(string(v)); err == nil {
+func newRegistrations(store RegistrationStore, identity *Identity, keys *Keys, client *goblnet.Client, sender Sender, attestors []goblnet.Address, log *slog.Logger) *Registrations {
+	accepted := make(map[goblnet.Address]bool, len(attestors))
+	for _, a := range attestors {
+		// The authority never names itself (spec §7).
+		if canon, err := goblnet.ParseAddress(string(a)); err == nil && canon != identity.Address() {
 			accepted[canon] = true
 		}
 	}
 	return &Registrations{
-		store:         store,
-		identity:      identity,
-		client:        client,
-		sender:        sender,
-		verifiers:     accepted,
-		lookupBaseURL: lookupBaseURL,
-		log:           log,
+		store:     store,
+		identity:  identity,
+		keys:      keys,
+		client:    client,
+		sender:    sender,
+		attestors: accepted,
+		log:       log,
 	}
 }
 
-// Register processes a registration request: a delivery to this
-// authority's inbox of the subject's party envelope. The subject is the
-// envelope's from address, confirmed by a signature for this authority
-// with the subject's current key, a new key, or both (spec §7.3). It
-// resolves the subject's own GET /who to confirm the address serves an
-// identity, updates the subject's key lineage, and requires a
-// verification from an accepted provider binding a key in it: the
-// authority registers only verified parties. It countersigns the
-// envelope as the Authority, persists the record, and queues
-// asynchronous delivery back to the subject's inbox. The persisted
-// record is returned once stored; delivery happens in the background.
-func (d *Registrations) Register(ctx context.Context, env *gobl.Envelope) (*models.Registration, error) {
-	if err := env.Validate(); err != nil {
-		d.log.Warn("inbox.rejected", "reason", "validation", "error", err.Error())
-		return nil, ErrValidation.WithMessage("envelope failed validation: %s", err.Error())
+// Countersign handles an envelope delivered to the authority's inbox,
+// with or without its document. The subject is the envelope's from
+// address, which the delivery confirms it controls. The authority
+// needs an attestation of the subject by an attestor it accepts, less
+// than a year old: on this envelope, or kept from an earlier one. It
+// then countersigns the header, naming the attestor, and delivers the
+// header and its signatures back to the subject's inbox in the
+// background. On a party envelope that is the subject's registration;
+// on any other, a record of the signing time.
+func (d *Registrations) Countersign(ctx context.Context, env *gobl.Envelope) error {
+	if env == nil || env.Head == nil {
+		return ErrValidation.WithMessage("envelope has no header")
 	}
-
-	confs, err := d.client.DeliveryConfirmations(ctx, env, d.identity.Address())
-	if err != nil {
+	if hasDocument(env) {
+		if err := env.Validate(); err != nil {
+			d.log.Warn("inbox.rejected", "reason", "validation", "error", err.Error())
+			return ErrValidation.WithMessage("envelope failed validation: %s", err.Error())
+		}
+	}
+	if err := d.client.VerifyHeaderDelivery(ctx, env, d.identity.Address()); err != nil {
 		if errors.Is(err, goblnet.ErrUnavailable) {
 			d.log.Warn("inbox.rejected", "reason", "verify_unavailable", "error", err.Error())
-			return nil, ErrUnavailable.WithMessage("could not reach the sender's key endpoint; retry later")
+			return ErrUnavailable.WithMessage("could not reach the sender's key endpoint; retry later")
 		}
 		d.log.Warn("inbox.rejected", "reason", "verify_failed", "error", err.Error())
-		return nil, ErrUnauthorized.WithMessage("envelope is not signed by its sender for this authority: %s", err.Error())
+		return ErrUnauthorized.WithMessage("envelope is not signed by its sender for this authority: %s", err.Error())
 	}
-	sender, err := goblnet.ParseAddress(env.Head.From.Opaque())
+	subject, err := goblnet.ParseAddress(env.Head.From.Opaque())
 	if err != nil {
-		return nil, ErrValidation.WithCause(err)
+		return ErrValidation.WithCause(err)
 	}
-	// Only fresh signatures count (spec §7.3): a replayed earlier
-	// request does not show that the sender holds its keys now.
-	confs = freshConfirmations(confs, time.Now())
-	if len(confs) == 0 {
-		d.log.Warn("inbox.rejected", "reason", "stale_request", "caller", string(sender))
-		return nil, ErrUnauthorized.WithMessage("registration requests must be signed within the last %s", goblnet.MaxRequestAge)
-	}
-	if _, ok := env.Extract().(*org.Party); !ok {
-		d.log.Warn("inbox.rejected", "reason", "not_a_party", "caller", string(sender))
-		return nil, ErrValidation.WithMessage("registration envelope must contain an org.Party")
-	}
-	public, err := takeListing(env)
+	listing, listed, err := takeListing(env)
 	if err != nil {
-		d.log.Warn("inbox.rejected", "reason", "listing", "caller", string(sender))
-		return nil, err
+		d.log.Warn("inbox.rejected", "reason", "listing", "subject", string(subject))
+		return err
 	}
 
-	// Any signature claiming to be this authority's must actually be one:
-	// a renewal carries the previous countersignature, and a broken or
-	// forged copy means the envelope is not what was endorsed.
-	if err := d.verifyOwnSignatures(env); err != nil {
-		d.log.Warn("inbox.rejected", "reason", "own_signature_invalid", "caller", string(sender), "error", err.Error())
-		return nil, ErrUnauthorized.WithMessage("envelope carries an invalid countersignature claiming this authority")
-	}
-
-	if err := d.checkWho(ctx, sender); err != nil {
-		return nil, err
-	}
-
-	prev, err := d.store.Get(ctx, sender)
+	rec, err := d.store.Get(ctx, subject)
 	switch {
 	case errors.Is(err, repos.ErrNotFound):
-		prev = nil
+		rec = nil
 	case err != nil:
-		return nil, ErrInternal.WithCause(err)
+		return ErrInternal.WithCause(err)
+	}
+	if rec.Withdrawn() {
+		d.log.Warn("inbox.rejected", "reason", "withdrawn", "subject", string(subject))
+		return ErrForbidden.WithMessage("the registration of %s has been withdrawn", subject)
 	}
 
-	// Accepted verifications bind a subject key with cnf; one counts
-	// only while that key is in the subject's lineage, which a rollover
-	// extends and a lost key or a new holder of the address restarts.
-	verifications, verr := d.acceptedVerifications(ctx, env, sender)
-	var lineage []*models.LineageKey
-	if prev != nil {
-		lineage = prev.Lineage
-	}
-	lineage, err = nextLineage(lineage, confs, time.Now().UTC())
+	att, changed, err := d.attestation(ctx, env, subject, rec)
 	if err != nil {
-		d.log.Warn("inbox.rejected", "reason", "lineage", "caller", string(sender), "keys", len(confs))
-		return nil, ErrValidation.WithMessage("%s", err.Error())
+		return err
 	}
-	verifier := pickVerifier(verifications, lineage)
-	if verifier == "" {
-		if verr != nil {
-			d.log.Warn("inbox.rejected", "reason", "verifier_unavailable", "caller", string(sender), "error", verr.Error())
-			return nil, ErrUnavailable.WithMessage("could not reach a verifier's key endpoint; retry later")
+	if rec == nil {
+		rec = models.NewRegistration(subject)
+	}
+	if changed || listed {
+		rec.Attestor, rec.AttestedAt = att.Attestor, att.IssuedAt
+		if listed {
+			rec.Listing = listing
 		}
-		d.log.Warn("inbox.rejected", "reason", "unverified", "caller", string(sender))
-		return nil, ErrForbidden.WithMessage("registration needs a countersignature from an accepted verifier binding the subject's key")
+		if err := d.store.Put(ctx, rec); err != nil {
+			if errors.Is(err, repos.ErrConflict) {
+				return ErrUnavailable.WithMessage("another request for %s is in progress; retry later", subject)
+			}
+			d.log.Error("inbox.persist_failed", "subject", string(subject), "error", err.Error())
+			return ErrInternal.WithCause(err)
+		}
 	}
 
-	// Stamp the discovery link to the public record before signing:
-	// stamping replaces any copy from an earlier countersign round —
-	// duplicate link keys make the envelope invalid. Header links are
-	// unsigned (mutable post-signature) by design; the link is a
-	// discovery hint, not part of the trust claim.
-	d.stampDiscoveryLink(env)
-	d.dropRequestSignatures(env, sender)
-
-	// Countersign: adds the Authority signature for the subject's
-	// address and current key, with the verifier claim and a 90-day
-	// exp, and addresses the envelope back to the subject. UUID and
-	// digest unchanged.
-	if err := d.identity.CounterSign(env, CounterSignOptions{
-		Subject:  sender,
-		Key:      lineage[len(lineage)-1].JKT,
-		Verifier: verifier,
-	}); err != nil {
-		d.log.Error("inbox.countersign_failed", "caller", string(sender), "error", err.Error())
-		return nil, ErrInternal.WithCause(err)
-	}
-
-	// Persist before delivery so the record exists even if the
-	// downstream POST fails.
-	rec, err := d.upsert(ctx, prev, sender, env, verifier, lineage, public)
+	key, err := d.keys.Current()
 	if err != nil {
-		d.log.Error("inbox.persist_failed", "caller", string(sender), "error", err.Error())
-		return nil, ErrInternal.WithCause(err)
+		return err
+	}
+	// The result has the header and the authority's two signatures:
+	// its countersignature, and the one confirming the delivery.
+	out := goblnet.HeaderOnly(env)
+	out.Signatures = nil
+	self := d.identity.Address()
+	if err := goblnet.Countersign(out, key, self, subject, head.WithAttestor(att.Attestor.String())); err != nil {
+		d.log.Error("inbox.countersign_failed", "subject", string(subject), "error", err.Error())
+		return ErrInternal.WithCause(err)
+	}
+	if err := goblnet.Sign(out, key, self, subject); err != nil {
+		d.log.Error("inbox.countersign_failed", "subject", string(subject), "error", err.Error())
+		return ErrInternal.WithCause(err)
 	}
 	d.log.Info("inbox.accepted",
-		"caller", string(sender),
-		"envelope", env.Head.UUID.String(),
-		"verifier", string(verifier),
-		"lineage", len(lineage),
+		"subject", string(subject),
+		"envelope", out.Head.UUID.String(),
+		"attestor", string(att.Attestor),
 	)
-
-	// Fire-and-forget delivery: the caller is acknowledged as soon
-	// as we've persisted; the actual /inbox POST is done async. The
-	// goroutine mutates its record (attempts/status), so hand it a copy
-	// — the record returned to the caller stays immutable after return.
-	recCopy := *rec
-	go d.deliverAsync(sender, env, &recCopy)
-
-	return rec, nil
+	go d.deliver(subject, out)
+	return nil
 }
 
-// checkWho confirms the subject of a registration is a sending
-// participant: GET /who on it must return a verified identity. A 204
-// marks a receive-only account, which cannot register.
-func (d *Registrations) checkWho(ctx context.Context, sender goblnet.Address) error {
-	_, err := d.client.Who(ctx, sender)
-	if err == nil {
-		return nil
+// attestation returns the attestation the authority names for subject:
+// the most recent of those on env by an accepted attestor and the one
+// kept in rec. One not seen before counts only while its attestor's
+// key is valid (spec §7.1). It reports whether the result differs from
+// the one kept, and fails with ErrForbidden when there is none.
+func (d *Registrations) attestation(ctx context.Context, env *gobl.Envelope, subject goblnet.Address, rec *models.Registration) (*goblnet.Attestation, bool, error) {
+	var kept, best *goblnet.Attestation
+	if rec != nil && d.attestors[rec.Attestor] && time.Since(rec.AttestedAt) <= attestationAge {
+		kept = &goblnet.Attestation{Attestor: rec.Attestor, IssuedAt: rec.AttestedAt}
+		best = kept
 	}
-	// A transient outage while resolving the sender's who must not
-	// permanently reject the registration: senders stop retrying on
-	// 4xx, so surface a retryable condition instead.
-	if errors.Is(err, goblnet.ErrUnavailable) {
-		d.log.Warn("inbox.rejected", "reason", "who_unavailable", "caller", string(sender), "error", err.Error())
-		return ErrUnavailable.WithMessage("could not reach sender's public identity; retry later")
-	}
-	reason := "who_failed"
-	msg := "could not resolve sender's public identity"
-	switch {
-	case errors.Is(err, goblnet.ErrNoContent):
-		reason = "who_no_content"
-		msg = "sender does not publish a public identity; senders must serve GET /who"
-	case errors.Is(err, goblnet.ErrPending):
-		reason = "who_pending"
-		msg = "sender defers identity disclosure; senders must serve GET /who openly to register"
-	}
-	d.log.Warn("inbox.rejected", "reason", reason, "caller", string(sender), "error", err.Error())
-	return ErrForbidden.WithMessage("%s", msg)
-}
-
-// acceptedVerifications returns the valid countersignatures for
-// subject on env from accepted verification providers. The crypto
-// check matters: naming a verifier whose signature consumers would
-// reject makes the registry attest to garbage. The error is non-nil
-// only when a provider's key endpoint was unreachable
-// (net.ErrUnavailable).
-func (d *Registrations) acceptedVerifications(ctx context.Context, env *gobl.Envelope, subject goblnet.Address) ([]*goblnet.Verification, error) {
-	var (
-		found       []*goblnet.Verification
-		unavailable error
-	)
-	for v := range d.verifiers {
-		vs, err := d.client.FindVerifications(ctx, env, v, subject)
+	var unavailable error
+	for attestor := range d.attestors {
+		found, err := d.client.FindAttestations(ctx, env, attestor, subject)
 		if err != nil {
 			if errors.Is(err, goblnet.ErrUnavailable) {
 				unavailable = err
 			}
 			continue
 		}
-		found = append(found, vs...)
-	}
-	return found, unavailable
-}
-
-// pickVerifier returns the verifier of the most recent verification
-// whose cnf names a key in lineage, or "".
-func pickVerifier(vs []*goblnet.Verification, lineage []*models.LineageKey) goblnet.Address {
-	var best *goblnet.Verification
-	for _, v := range vs {
-		if !inLineage(lineage, v.Key) {
-			continue
-		}
-		if best == nil || v.IssuedAt.After(best.IssuedAt) {
-			best = v
-		}
-	}
-	if best == nil {
-		return ""
-	}
-	return best.Verifier
-}
-
-func inLineage(lineage []*models.LineageKey, jkt string) bool {
-	if jkt == "" {
-		return false
-	}
-	for _, k := range lineage {
-		if k.JKT == jkt {
-			return true
-		}
-	}
-	return false
-}
-
-// dropRequestSignatures removes the subject's signatures for this
-// authority: they confirmed the registration request and have served
-// their purpose (spec §5).
-func (d *Registrations) dropRequestSignatures(env *gobl.Envelope, sender goblnet.Address) {
-	sigs := env.Signatures[:0]
-	for _, sig := range env.Signatures {
-		if p, err := head.SignedPayload(sig); err == nil {
-			iss, ierr := goblnet.ParseAddress(p.Iss)
-			aud, aerr := goblnet.ParseAddress(p.Aud)
-			if ierr == nil && aerr == nil && iss == sender && aud == d.identity.Address() {
+		for _, a := range found {
+			seen := kept != nil && a.Attestor == kept.Attestor && a.IssuedAt.Equal(kept.IssuedAt)
+			if seen || !a.Current {
 				continue
 			}
+			if best == nil || a.IssuedAt.After(best.IssuedAt) {
+				best = a
+			}
 		}
-		sigs = append(sigs, sig)
 	}
-	env.Signatures = sigs
+	switch {
+	case best != nil:
+		return best, best != kept, nil
+	case unavailable != nil:
+		d.log.Warn("inbox.rejected", "reason", "attestor_unavailable", "subject", string(subject), "error", unavailable.Error())
+		return nil, false, ErrUnavailable.WithMessage("could not reach an attestor's key endpoint; retry later")
+	}
+	d.log.Warn("inbox.rejected", "reason", "unattested", "subject", string(subject))
+	return nil, false, ErrForbidden.WithMessage("%s has no current attestation from an attestor this authority accepts", subject)
 }
 
-// verifyOwnSignatures checks every signature claiming this authority's
-// address against its own published keys. Returns an error when one
-// claims an unknown key or fails verification; envelopes without any
-// such signature (a first registration) pass untouched.
-func (d *Registrations) verifyOwnSignatures(env *gobl.Envelope) error {
-	for _, sig := range env.Signatures {
-		p, err := head.SignedPayload(sig)
-		if err != nil {
-			continue
+// deliver sends a countersigned header to the subject's inbox, trying
+// again after a temporary failure. The envelope is never signed again:
+// a subject that does not receive it asks again (spec §7.1).
+func (d *Registrations) deliver(subject goblnet.Address, env *gobl.Envelope) {
+	for attempt := 0; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), deliveryTimeout)
+		err := d.sender.Send(ctx, env)
+		cancel()
+		if err == nil {
+			d.log.Info("inbox.delivered", "subject", string(subject), "envelope", env.Head.UUID.String())
+			return
 		}
-		iss, err := goblnet.ParseAddress(p.Iss)
-		if err != nil || iss != d.identity.Address() {
-			continue
+		if !errors.Is(err, goblnet.ErrUnavailable) || attempt >= len(deliveryBackoff) {
+			d.log.Warn("inbox.delivery_failed",
+				"subject", string(subject),
+				"envelope", env.Head.UUID.String(),
+				"attempts", attempt+1,
+				"error", err.Error(),
+			)
+			return
 		}
-		pub := d.identity.FindKey(sig.KeyID())
-		if pub == nil {
-			return fmt.Errorf("signature claims this authority with unknown key %q", sig.KeyID())
-		}
-		if err := env.Head.Verify(sig, pub); err != nil {
-			return fmt.Errorf("signature claiming this authority does not verify: %w", err)
-		}
+		time.Sleep(deliveryBackoff[attempt])
 	}
-	return nil
 }
 
-// stampDiscoveryLink replaces the authority's discovery link on the
-// envelope: every earlier round's copy is stripped first, since
-// duplicate link keys fail envelope validation and links accumulate
-// as the same envelope returns for renewals and verification.
-func (d *Registrations) stampDiscoveryLink(env *gobl.Envelope) {
-	if d.lookupBaseURL == "" || env.Head == nil {
-		return
-	}
-	links := make([]*head.Link, 0, len(env.Head.Links)+1)
-	for _, l := range env.Head.Links {
-		if l != nil && l.Category == head.LinkCategoryKeyVerification && l.Key == "lookup" {
-			continue
-		}
-		links = append(links, l)
-	}
-	env.Head.Links = append(links, &head.Link{
-		Category: head.LinkCategoryKeyVerification,
-		Key:      "lookup",
-		URL:      d.lookupBaseURL + "/parties/" + env.Head.UUID.String(),
-	})
-}
-
-// Find resolves a public lookup key — either an envelope UUID or a
-// GOBL Net address — to its registration record. The path syntax is
-// overloaded deliberately: operators can deep-link by UUID (immutable
-// reference from the head.Link) or by human-readable address.
-func (d *Registrations) Find(ctx context.Context, key string) (*models.Registration, error) {
-	if id, err := uuid.Parse(key); err == nil {
-		return d.found(d.store.GetByUUID(ctx, id))
-	}
-	addr, err := goblnet.ParseAddress(key)
+// Find returns the registration kept for an address.
+func (d *Registrations) Find(ctx context.Context, address string) (*models.Registration, error) {
+	addr, err := goblnet.ParseAddress(address)
 	if err != nil {
 		return nil, ErrNotFound
 	}
-	return d.found(d.store.Get(ctx, addr))
-}
-
-// found maps a repository lookup result onto domain errors.
-func (d *Registrations) found(rec *models.Registration, err error) (*models.Registration, error) {
+	rec, err := d.store.Get(ctx, addr)
 	switch {
 	case errors.Is(err, repos.ErrNotFound):
 		return nil, ErrNotFound
@@ -371,90 +235,45 @@ func (d *Registrations) found(rec *models.Registration, err error) (*models.Regi
 	return rec, nil
 }
 
-// upsert writes the registration record for sender from the freshly
-// countersigned envelope, building on prev (nil for a first
-// registration, preserving the store's _rev token otherwise). A nil
-// public keeps the record's listing.
-func (d *Registrations) upsert(ctx context.Context, prev *models.Registration, sender goblnet.Address, env *gobl.Envelope, verifier goblnet.Address, lineage []*models.LineageKey, public *bool) (*models.Registration, error) {
-	rec := prev
-	prevVerifier := goblnet.Address("")
-	if rec == nil {
-		rec = models.NewRegistration(sender, env.Head.UUID)
-	} else {
-		prevVerifier = rec.Verifier
-		rec.IncomingEnvelopeUUID = env.Head.UUID
-		rec.ReceivedAt = time.Now().UTC()
-		rec.DeliveryAttempts = 0
-		rec.LastDeliveryError = ""
-		rec.LastDeliveryAt = nil
+// Withdraw makes the authority refuse an address from now on (spec §7):
+// its registration stops counting within 30 days.
+func (d *Registrations) Withdraw(ctx context.Context, address string) error {
+	addr, err := goblnet.ParseAddress(address)
+	if err != nil {
+		return ErrValidation.WithCause(err)
 	}
-	rec.Verifier = verifier
-	rec.Status = models.StatusCountersigned
-	rec.CountersignedEnvelope = env
-	rec.Lineage = lineage
-	if public != nil {
-		rec.Public = *public
+	rec, err := d.store.Get(ctx, addr)
+	switch {
+	case errors.Is(err, repos.ErrNotFound):
+		rec = models.NewRegistration(addr)
+	case err != nil:
+		return ErrInternal.WithCause(err)
 	}
-	// The verification timestamp is kept across renewals with the
-	// same verifier, and stamped fresh when another one verifies.
-	if rec.VerifiedAt == nil || verifier != prevVerifier {
-		now := time.Now().UTC()
-		rec.VerifiedAt = &now
-	}
-	if err := d.store.Put(ctx, rec); err != nil {
-		return nil, err
-	}
-	return rec, nil
-}
-
-// deliverAsync POSTs the countersigned envelope to the sender's own
-// /inbox and records the outcome. The protocol is asynchronous; the
-// original caller is acknowledged as soon as the record is persisted.
-func (d *Registrations) deliverAsync(sender goblnet.Address, env *gobl.Envelope, rec *models.Registration) {
-	ctx, cancel := context.WithTimeout(context.Background(), deliveryTimeout)
-	defer cancel()
-	rec.DeliveryAttempts++
 	now := time.Now().UTC()
-	rec.LastDeliveryAt = &now
-	if err := d.sender.Send(ctx, sender, env); err != nil {
-		rec.Status = models.StatusFailed
-		rec.LastDeliveryError = err.Error()
-		d.log.Warn("inbox.delivery_failed",
-			"caller", string(sender),
-			"envelope", env.Head.UUID.String(),
-			"attempts", rec.DeliveryAttempts,
-			"error", err.Error(),
-		)
-	} else {
-		rec.Status = models.StatusDelivered
-		rec.LastDeliveryError = ""
-		d.log.Info("inbox.delivered",
-			"caller", string(sender),
-			"envelope", env.Head.UUID.String(),
-		)
-	}
-	if err := d.store.Put(ctx, rec); err != nil {
-		d.log.Error("inbox.persist_post_delivery_failed",
-			"caller", string(sender),
-			"envelope", env.Head.UUID.String(),
-			"error", err.Error(),
-		)
-	}
+	rec.WithdrawnAt = &now
+	return d.put(ctx, rec)
 }
 
-// requestClockSkew is the clock skew allowed on a request's signing
-// times (spec §6).
-const requestClockSkew = 30 * time.Second
-
-// freshConfirmations returns the confirming signatures made within
-// goblnet.MaxRequestAge of now.
-func freshConfirmations(confs []*goblnet.ConfirmingSignature, now time.Time) []*goblnet.ConfirmingSignature {
-	oldest := now.Add(-goblnet.MaxRequestAge - requestClockSkew)
-	var out []*goblnet.ConfirmingSignature
-	for _, c := range confs {
-		if !c.IssuedAt.Before(oldest) {
-			out = append(out, c)
-		}
+// Restore lets a withdrawn address register again.
+func (d *Registrations) Restore(ctx context.Context, address string) error {
+	rec, err := d.Find(ctx, address)
+	if err != nil {
+		return err
 	}
-	return out
+	rec.WithdrawnAt = nil
+	return d.put(ctx, rec)
+}
+
+func (d *Registrations) put(ctx context.Context, rec *models.Registration) error {
+	if err := d.store.Put(ctx, rec); err != nil {
+		if errors.Is(err, repos.ErrConflict) {
+			return ErrConflict.WithMessage("the record changed; try again")
+		}
+		return ErrInternal.WithCause(err)
+	}
+	return nil
+}
+
+func hasDocument(env *gobl.Envelope) bool {
+	return env.Document != nil && !env.Document.IsEmpty()
 }
